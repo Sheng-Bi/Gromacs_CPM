@@ -5,6 +5,12 @@ kernels, and GPU reciprocal-space charge solving. This release contains the
 implementation used for *Kernel-Level Constant-Potential Molecular Dynamics in
 GROMACS* by Sheng Bi, Mathieu Salanne, Jun Cheng and Guang Feng.
 
+The paper is published in **Journal of Chemical Theory and Computation**
+(online November 28, 2026).
+[Journal article](https://doi.org/10.1021/acs.jctc.6c02151) ·
+[Open-access preprint](https://arxiv.org/abs/2610.15733) ·
+[How to cite](#how-to-cite)
+
 ## Build
 
 Use CMake 3.x (3.22.1 was verified), GCC 11 and a compatible CUDA toolkit.
@@ -50,6 +56,28 @@ saved measurements, simulation inputs and completed CNT trajectories used by
 and commands for the optimized benchmarks, independent nanotube repeats and
 paired 10 ns charge-ordering control.
 The versioned code and companion data archives will accompany publication.
+
+## How to cite
+
+If you use this implementation in your research, please cite:
+
+Bi, S.; Salanne, M.; Cheng, J.; Feng, G. Kernel-Level Constant-Potential Molecular
+Dynamics in GROMACS. *Journal of Chemical Theory and Computation* **2026**.
+DOI: [10.1021/acs.jctc.6c02151](https://doi.org/10.1021/acs.jctc.6c02151).
+
+```bibtex
+@article{Bi2026GromacsCPM,
+  author  = {Bi, Sheng and Salanne, Mathieu and Cheng, Jun and Feng, Guang},
+  title   = {Kernel-Level Constant-Potential Molecular Dynamics in {GROMACS}},
+  journal = {Journal of Chemical Theory and Computation},
+  year    = {2026},
+  doi     = {10.1021/acs.jctc.6c02151},
+  url     = {https://doi.org/10.1021/acs.jctc.6c02151}
+}
+```
+
+The code snapshot associated with the article is
+[`e4b10ae68817`](https://github.com/Sheng-Bi/Gromacs_CPM/tree/e4b10ae6881799580205b477c00aedbbd64b845e).
 
 ## License
 
