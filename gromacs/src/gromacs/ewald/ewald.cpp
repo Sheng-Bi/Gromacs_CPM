@@ -324,7 +324,8 @@ real ewald_charge_correction(const t_commrec*  cr,
                              const real        lambda,
                              const matrix      box,
                              real*             dvdlambda,
-                             tensor            vir)
+                             tensor            vir,
+                             const double*     forceQsum)
 
 {
     real vol, fac, qs2A, qs2B, vc, enercorr;
@@ -338,8 +339,8 @@ real ewald_charge_correction(const t_commrec*  cr,
         fac = M_PI * ONE_4PI_EPS0
               / (fr->ic->epsilon_r * 2.0 * vol * vol * gmx::square(fr->ic->ewaldcoeff_q));
 
-        qs2A = fr->qsum[0] * fr->qsum[0];
-        qs2B = fr->qsum[1] * fr->qsum[1];
+        qs2A = gmx::square(forceQsum ? forceQsum[0] : fr->qsum[0]);
+        qs2B = gmx::square(forceQsum ? forceQsum[1] : fr->qsum[1]);
 
         vc = (qs2A * (1 - lambda) + qs2B * lambda) * fac;
 

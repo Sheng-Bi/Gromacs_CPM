@@ -78,6 +78,7 @@ void ewald_LRcorrection(int               numAtomsLocal,
                         rvec*             f,
                         real*             Vcorr_q,
                         real              lambda_q,
-                        real*             dvdlambda_q);
+                        real*             dvdlambda_q,
+                        const double*     forceQsum = nullptr);
 
 #endif

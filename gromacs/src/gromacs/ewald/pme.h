@@ -347,24 +347,6 @@ void gmx_pme_calc_Aq_self(gmx::ArrayRef<const real> q_electrode,
                           real                      epsilon_r,
                           real*                     phi_self);
 
-/*! \brief Compute 3DC correction for electrode atoms in matrix-free CG.
- *
- * The 3DC correction for electrode atom i is:
- *   φ_3dc(i) = (4π/V) * z_i * Σ_j z_j * q_j
- * where V is the box volume and z is the z-coordinate.
- *
- * \param[in]  x_electrode   Electrode atom positions
- * \param[in]  q_electrode   Electrode atom charges
- * \param[in]  nEleAtoms     Number of electrode atoms
- * \param[in]  box           Simulation box
- * \param[out] phi_3dc       Output: 3DC correction potential at electrode positions
- */
-void gmx_pme_calc_Aq_3dc(gmx::ArrayRef<const gmx::RVec> x_electrode,
-                         gmx::ArrayRef<const real>      q_electrode,
-                         int                            nEleAtoms,
-                         const matrix                   box,
-                         real*                          phi_3dc);
-
 /*! \brief Compute A*q for matrix-free CG (combines all components).
  *
  * Computes the total electrode-electrode potential:

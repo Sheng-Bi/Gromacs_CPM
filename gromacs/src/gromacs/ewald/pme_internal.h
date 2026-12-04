@@ -374,6 +374,7 @@ struct gmx_pme_t
 
     class EwaldBoxZScaler* boxScaler; /**< The scaling data Ewald uses with walls (set at pme_init constant for the entire run) */
 
+    bool     cpmPeriodicZ; /**< Physical short-range images along z. */
     gmx_bool bEwald3DC; /**< True if ewald_geometry = 3dc (slab correction needed) */
 
     int ljpme_combination_rule; /* Type of combination rule in LJ-PME */
@@ -470,6 +471,7 @@ struct gmx_pme_t
     // Lagrange multipliers; U = lambda1/evscale is otherwise discarded.
     // Written to electrode_potential.dat so galvanostatic runs record the
     // voltage response, which is the measured quantity in a GCD experiment.
+    double cpmLiquidCharge = 0; // Non-electrode charge entering the slab potential.
     double cpm_cell_voltage = 0.0;
 
     // bisheng 2026 - galvanostatic cycling with voltage cut-offs ("mode = cutoff"

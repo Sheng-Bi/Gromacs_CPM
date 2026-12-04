@@ -61,7 +61,7 @@ run_case() { # run_case <case> <nsteps> <mode:cpu|gpu> [aux files...]
   local d="$WORK/$c/$mode"
   fresh_dir "$d"; ( cd "$d" || exit 1
     case "$c" in
-      01_*|02_*|04_*|06_*|17_*) ln -sf "$MTX/MatrixA.dat" .; ln -sf "$MTX/inv_MatrixA.dat" . ;;
+      01_*|02_*|04_*|06_*|17_*) ln -sf "$MTX/MatrixA.dat" "$MTX/inv_MatrixA.dat" "$MTX/MatrixA.meta" . ;;
     esac
     # aux files are given as "source:destination" so a case can supply e.g.
     # electrode_eta_uniform.dat under the name the code expects.

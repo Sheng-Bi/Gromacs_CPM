@@ -104,6 +104,7 @@ real ewald_charge_correction(const t_commrec*  cr,
                              real              lambda,
                              const matrix      box,
                              real*             dvdlambda,
-                             tensor            vir);
+                             tensor            vir,
+                             const double*     forceQsum = nullptr);
 
 #endif

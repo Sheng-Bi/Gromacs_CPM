@@ -358,6 +358,24 @@ universal defaults. The Au(111) demonstration uses a reconstructed electrolyte
 model; validate interfacial structure, equilibration and parameter sensitivity
 before applying it to a new physical system.
 
+### Slab electrostatics (3DC)
+
+The liquid and electrode contributions to the charge solve use the same
+physical origin, half the physical box height. The 3DC coefficient uses the
+PME volume, including `wall-ewald-zfac` for `pbc = xy` with two walls, and
+the relative dielectric. This applies to single electrodes, two electrodes
+at specified voltage or charge, and extended-Lagrangian propagation.
+For a genuinely charged cell the solve also includes the position-dependent
+net-charge contribution of the slab background.
+
+The slab force and energy use the electrode charges selected for the current
+force evaluation. In a CUDA force-after-solve run these are the newly solved
+charges. The predictor schedule and extended Lagrangian use the charges at
+entry to the force pass. 3DC ignores the diagnostic
+`GMX_CPM_LEGACY_Q_ORDER` override. Alchemical perturbations of Coulomb
+charges require a lambda-dependent charge solve and are unsupported with CPM
+3DC.
+
 ### Flexible (mobile) electrodes
 
 Use `userint2 = 2` and leave the moving electrode atoms out of `freezegrps`,
@@ -414,7 +432,8 @@ show a transient and are not guaranteed bit-identical to an uninterrupted run.
 
 The state of the cut-off cycler (direction, imposed charge, number of
 reversals, averaged voltage) is part of `cpm_state.dat`, so `-cpi` continues
-the same cycle. `potential_control.dat` is read again at every start, so the
+the same cycle. New checkpoints also store the last realised voltage. Older
+checkpoints lack that sample. `potential_control.dat` is read again at every start, so the
 current, the limits or `Utau` can be changed on a restart; the average then
 continues from its saved value with the new time constant.
 
@@ -432,8 +451,8 @@ steady-state throughput.
 
 Keep all three files together. Metadata checks detect several mismatches,
 including atom count, geometry and Thomas–Fermi settings, but are not a full
-identity check of every input. A cache without metadata is accepted with a
-warning. Rebuild after changing atom order, geometry, box, Gaussian widths,
+identity check of every input. For 3DC, rebuild older matrices in a fresh directory. The loader requires
+metadata recording the effective Ewald height and checks the dielectric. Rebuild after changing atom order, geometry, box, Gaussian widths,
 Thomas–Fermi parameters or Ewald settings.
 
 Externally generated matrices must use this implementation's internal nm

@@ -28,6 +28,16 @@ the GPU. Set `GPU_ID` to choose a physical GPU. The mobile CPU case checks
 charge behavior only, not production energy conservation. See the
 [user guide](../../../docs/CPM_USER_GUIDE.md#flexible-mobile-electrodes).
 
+## 3DC force regression
+
+Run `python3 test_3dc.py /path/to/gmx` or append `--gpu` for CUDA NB and
+PME. The test creates its inputs in a temporary
+directory. It translates a corrugated six-site slab, compares dense and
+matrix-free charges, then uses those charges in a native fixed-charge PME
+run to check each liquid force component. Cases include xyz, two wall
+padding factors, two dielectrics, Thomas–Fermi screening and a genuinely
+charged slab. The GPU run also checks the first force after the solve.
+
 ## What each case checks
 
 | case | feature | assertion |

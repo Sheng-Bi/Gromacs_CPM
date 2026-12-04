@@ -735,6 +735,7 @@ gmx_pme_t* gmx_pme_init(const t_commrec*         cr,
 
     // bisheng 2025 - Store 3DC flag for matrix-free CG solver
     pme->bEwald3DC = (ir->ewald_geometry == eewg3DC);
+    pme->cpmPeriodicZ = (ir->ePBC == epbcXYZ);
 
     // bisheng 2025 - Store nstenergy for debug print frequency
     pme->nstenergy = ir->nstenergy;
@@ -1052,6 +1053,13 @@ void gmx_pme_calc_phik(gmx_pme_t* pme, gmx::ArrayRef<const gmx::RVec> x, gmx::Ar
 
 // bisheng 2025 - Matrix-free CG: compute A*q (electrode-electrode k-space potential)
 // This function reuses splines computed by gmx_pme_calc_phik (same electrode positions)
+static real cpmEwaldVolume(gmx_pme_t* pme, const matrix box)
+{
+    matrix scaled;
+    pme->boxScaler->scaleBox(box, scaled);
+    return scaled[XX][XX] * scaled[YY][YY] * scaled[ZZ][ZZ];
+}
+
 void gmx_pme_calc_Aq_kspace(gmx_pme_t*                     pme,
                             gmx::ArrayRef<const gmx::RVec> x_electrode,
                             gmx::ArrayRef<const real>      q_electrode,
@@ -1114,7 +1122,7 @@ void gmx_pme_calc_Aq_kspace(gmx_pme_t*                     pme,
     // Steps 2-4: FFT forward, solve, FFT backward, copy back
     // These must be done in a parallel region with ALL pme->nthread threads,
     // because the FFT was initialized for parallel execution with that many threads.
-    real vol = box[XX][XX] * box[YY][YY] * box[ZZ][ZZ];
+    real vol = cpmEwaldVolume(pme, box);
 
     #pragma omp parallel num_threads(nthread)
     {
@@ -1148,7 +1156,6 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
                                   const matrix                   box,
                                   real                           beta,
                                   real                           rcoulomb,
-                                  gmx_bool                       b3dc,
                                   int                            nthreads)
 {
     g_cpmNlistGen++; // bisheng 2026 - the device copy of the CSR list is now stale
@@ -1191,7 +1198,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
 
             dx -= boxx * std::round(dx / boxx);
             dy -= boxy * std::round(dy / boxy);
-            if (!b3dc)
+            if (pme->cpmPeriodicZ)
             {
                 dz -= boxz * std::round(dz / boxz);
             }
@@ -1239,7 +1246,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
 
             dx -= boxx * std::round(dx / boxx);
             dy -= boxy * std::round(dy / boxy);
-            if (!b3dc)
+            if (pme->cpmPeriodicZ)
             {
                 dz -= boxz * std::round(dz / boxz);
             }
@@ -1263,7 +1270,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
                     const real eta_ij = (eta_i * eta_j) / std::sqrt(eta_i2 + eta_j2);
 
                     real term2 = std::erfc(eta_ij * r) * inv_r;
-                    pme->sr_nlist_coeff[idx] = term1 - term2;
+                    pme->sr_nlist_coeff[idx] = (term1 - term2) / pme->epsilon_r;
                 }
                 else
                 {
@@ -1328,7 +1335,7 @@ void gmx_pme_calc_Aq_sr(gmx_pme_t*                     pme,
     // Check if neighbor list needs rebuild
     if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
     {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, b3dc, nthreads);
+        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
     }
 
     // Use neighbor list for efficient A*q computation
@@ -1381,8 +1388,7 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
     // Apply the same rebuild check as gmx_pme_calc_Aq_sr.
     if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
     {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, pme->ewaldcoeff_q, rcoulomb,
-                              b3dc, nthreads);
+        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, pme->ewaldcoeff_q, rcoulomb, nthreads);
     }
 
     // Use thread-local force buffers to avoid race conditions
@@ -1422,7 +1428,7 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
 
                 dx -= boxx * std::round(dx / boxx);
                 dy -= boxy * std::round(dy / boxy);
-                if (!b3dc)
+                if (pme->cpmPeriodicZ)
                 {
                     dz -= boxz * std::round(dz / boxz);
                 }
@@ -1490,34 +1496,27 @@ void gmx_pme_calc_Aq_self(gmx::ArrayRef<const real> q_electrode,
     // Self-term: phi_self(i) = (sqrt(2)*eta[i] - 2*beta) / sqrt(pi) * q_i
     // This matches cpm_matrix.cpp calc_matrix_self with per-atom eta
     // No Coulomb constant - matrix is in 1/nm units
-    (void)epsilon_r;  // Unused - kept for API compatibility
     const real inv_sqrt_pi = 1.0 / std::sqrt(M_PI);
 
     for (int i = 0; i < nEleAtoms; i++)
     {
         const real self_coeff = (std::sqrt(2.0) * eta_per_atom[i] - 2.0 * beta) * inv_sqrt_pi;
-        phi_self[i] = self_coeff * q_electrode[i];
+        phi_self[i] = self_coeff * q_electrode[i] / epsilon_r;
     }
 }
 
-// bisheng 2025 - Matrix-free CG: compute 3DC correction for electrode atoms
-void gmx_pme_calc_Aq_3dc(gmx::ArrayRef<const gmx::RVec> x_electrode,
-                         gmx::ArrayRef<const real>      q_electrode,
-                         int                            nEleAtoms,
-                         const matrix                   box,
-                         real                           epsilon_r,
-                         real*                          phi_3dc)
+// A_slab q in inverse nm. The physical cell sets the common coordinate
+// origin; the padded PME cell sets the field strength.
+static void gmx_pme_calc_Aq_3dc(gmx::ArrayRef<const gmx::RVec> x_electrode,
+                                gmx::ArrayRef<const real>      q_electrode,
+                                int                            nEleAtoms,
+                                const matrix                   box,
+                                real                           epsilon_r,
+                                real                           effectiveVolume,
+                                real*                          phi_3dc)
 {
-    // 3DC correction: phi_3dc(i) = (4*pi/V) * z_i * sum_j(z_j * q_j)
-    // This matches cpm_matrix.cpp line 240: factor = 4.0 * c_pi / volume
-    // Z-coordinates are shifted so center of box is at z=0 (line 239, 247-248)
-    // No Coulomb constant - matrix is in 1/nm units
-    (void)epsilon_r;  // Unused - kept for API compatibility
-
-    real vol       = box[XX][XX] * box[YY][YY] * box[ZZ][ZZ];
-    real boxz      = box[ZZ][ZZ];
-    real zShift    = boxz / 2.0;  // Shift z so center of box is at z=0
-    real prefactor = 4.0 * M_PI / vol;
+    const real zShift = box[ZZ][ZZ] / 2;
+    const real prefactor = 4 * M_PI / (effectiveVolume * epsilon_r);
 
     // Compute dipole moment sum: Σ_j (z_j - zShift) * q_j
     real dipole_sum = 0.0;
@@ -1591,7 +1590,8 @@ static void debug_compare_Aq_components(gmx_pme_t*                     pme,
     // 3DC correction
     if (b3dc)
     {
-        gmx_pme_calc_Aq_3dc(x_electrode, q_ref, nEleAtoms, box, pme->epsilon_r, phi_3dc.data());
+        gmx_pme_calc_Aq_3dc(x_electrode, q_ref, nEleAtoms, box, pme->epsilon_r,
+                            cpmEwaldVolume(pme, box), phi_3dc.data());
     }
 
     // Convert k-space from kJ/mol/e to 1/nm
@@ -1741,7 +1741,7 @@ static bool cpm_gpu_cg_prepare(gmx_pme_t*                     pme,
     }
     if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
     {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, b3dc, nthreads);
+        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
     }
     if (g_cpmNlistGenUploaded != g_cpmNlistGen)
     {
@@ -1757,10 +1757,10 @@ static bool cpm_gpu_cg_prepare(gmx_pme_t*                     pme,
     for (int i = 0; i < nEleAtoms; i++)
     {
         z[i]        = x_electrode[i][ZZ] - zShift;
-        selfCoef[i] = (std::sqrt(2.0) * pme->eta_per_atom[i] - 2.0 * beta) * inv_sqrt_pi;
+        selfCoef[i] = (std::sqrt(2.0) * pme->eta_per_atom[i] - 2.0 * beta) * inv_sqrt_pi / pme->epsilon_r;
     }
-    const real     vol     = box[XX][XX] * box[YY][YY] * box[ZZ][ZZ];
-    const real     pref    = b3dc ? 4.0 * M_PI / vol : 0.0;
+    const real     vol     = cpmEwaldVolume(pme, box);
+    const real     pref    = b3dc ? 4.0 * M_PI / (vol * pme->epsilon_r) : 0.0;
     constexpr real potUnit = 1.0 / ELECTRONVOLT;
     constexpr real evscale = ELECTRONVOLT / ONE_4PI_EPS0;
     cpm_gpu_cg_set_step(z.data(), selfCoef.data(), pme->bThomasFermi ? pme->tf_diag.data() : nullptr,
@@ -1823,7 +1823,8 @@ void gmx_pme_calc_Aq(gmx_pme_t*                     pme,
     // Step 4: 3DC correction (if enabled)
     if (b3dc)
     {
-        gmx_pme_calc_Aq_3dc(x_electrode, q_electrode, nEleAtoms, box, pme->epsilon_r, phi_3dc.data());
+        gmx_pme_calc_Aq_3dc(x_electrode, q_electrode, nEleAtoms, box, pme->epsilon_r,
+                            cpmEwaldVolume(pme, box), phi_3dc.data());
     }
 
     // Sum all contributions - final result should be in V (volts)
@@ -3048,6 +3049,28 @@ void gmx_pme_extended_lagrangian_step(gmx_pme_t*                     pme,
         uqCall++;
     }
 
+    if (pot_or_charge == 1)
+    {
+        gmx_pme_calc_Aq(pme, x_electrode, gmx::constArrayRefFromArray(pme->ext_lag_q.data(), nEleAtoms),
+                        nEleAtoms, box, beta, rcoulomb, b3dc, Aq.data(), nthreads);
+        // A*q - b is the instantaneous electrode potential in volts.
+        double first = 0, second = 0;
+        const int nFirst = oneEle_or_not ? nEleAtoms : halfN;
+        for (int i = 0; i < nFirst; ++i)
+        {
+            first += double(Aq[i]) - b[i];
+        }
+        for (int i = nFirst; i < nEleAtoms; ++i)
+        {
+            second += double(Aq[i]) - b[i];
+        }
+        pme->cpm_cell_voltage = first / nFirst;
+        if (nFirst != nEleAtoms)
+        {
+            pme->cpm_cell_voltage -= second / (nEleAtoms - nFirst);
+        }
+    }
+
     // Copy result to output
     for (int i = 0; i < nEleAtoms; i++)
     {
@@ -3652,7 +3675,7 @@ static double cpm_gcd_cutoff_target(gmx_pme_t* pme, const gmx::CpmPotentialContr
     // The per-step voltage fluctuates by ~0.3 V; with Utau > 0 the cut-offs are
     // compared with an exponential moving average, the response time of the cycler.
     double Ucmp = U;
-    if (c.uTau > 0.0)
+    if (c.uTau > 0.0 && std::isfinite(U))
     {
         if (!pme->cpm_gcd_ufinit)
         {
@@ -3718,8 +3741,7 @@ void gmx_pme_cpm_write_restart(struct gmx_pme_t* pme, int64_t step, const real* 
     // TF off (there is no cached matrix on that path to trip the MatrixA.meta guard).
     fprintf(fp, "thomasFermi %d tfLtfSum %.12g tfVolSum %.12g\n",
             pme->bThomasFermi ? 1 : 0, pme->tf_ltf_sum, pme->tf_vol_sum);
-    // bisheng 2026 - cut-off cycler state, so a restart continues the same cycle
-    // (record present only once the cycler has started; readers before it skip it).
+    // Persist the active cut-off cycle across restarts.
     if (pme->cpm_gcd_started)
     {
         fprintf(fp, "gcdCutoff dir %d qset %.12g tprev %.12g nswitch %" PRId64 " ufilt %.12g ufinit %d\n",
@@ -3734,6 +3756,8 @@ void gmx_pme_cpm_write_restart(struct gmx_pme_t* pme, int64_t step, const real* 
     fprintf(fp, "predStep %" PRId64 "\n", pme->cpm_predStep);
     cpm_write_vector(fp, "extLagQ", pme->ext_lag_q);
     cpm_write_vector(fp, "extLagQdot", pme->ext_lag_qdot);
+    // Append optional fields so older readers can still consume the required prefix.
+    fprintf(fp, "cellVoltage %.17g\n", pme->cpm_cell_voltage);
     fclose(fp);
     if (std::rename(tmp.c_str(), "cpm_state.dat") != 0)
     {
@@ -3824,6 +3848,12 @@ bool gmx_pme_cpm_read_restart(struct gmx_pme_t* pme, int64_t expectedStep, int n
        && std::strcmp(tag, "predStep") == 0;
     ok = ok && cpm_read_vector(fp, "extLagQ", &pme->ext_lag_q);
     ok = ok && cpm_read_vector(fp, "extLagQdot", &pme->ext_lag_qdot);
+    if (ok && fscanf(fp, " cellVoltage %lf", &pme->cpm_cell_voltage) != 1)
+    {
+        // Legacy state contains no instantaneous voltage. Wait for a new sample
+        // before comparing cutoffs or updating the exponential filter.
+        pme->cpm_cell_voltage = std::numeric_limits<double>::quiet_NaN();
+    }
     fclose(fp);
     if (!ok)
     {
@@ -4171,7 +4201,32 @@ int gmx_pme_cpm_solve_charges(struct gmx_pme_t*              pme,
                 gmx_pme_calc_phik(pme, coordinates.subArray(0, nEleAtoms), gmx::arrayRefFromArray(constantCharge.data(), nEleAtoms), plr_coul, bFixElectrode);
             }
 
-            // Debug: print plr_coul stats to check consistency across steps
+            if (pme->bEwald3DC)
+            {
+                // For a genuinely charged slab E/c = M^2-Q*sum(q*s^2)-Q^2*L^2/12.
+                // All allowed charge variations conserve Q; common potentials
+                // drop out of the two-plate voltage and the projected solve.
+                double net = pme->cpmLiquidCharge;
+                if (pme->pot_or_charge == 1)
+                {
+                    net += pme->applied_total_charge;
+                    if (!pme->oneEle_or_not)
+                    {
+                        net += pme->applied_charge2;
+                    }
+                }
+                if (std::abs(net) > 1e-4)
+                {
+                    const double coeff = 2 * M_PI * ONE_4PI_EPS0 * net
+                                         / (pme->epsilon_r * cpmEwaldVolume(pme, box));
+                    for (int i = 0; i < nEleAtoms; ++i)
+                    {
+                        const double z = coordinates[i][ZZ] - box[ZZ][ZZ] / 2.0;
+                        plr_coul[i] -= static_cast<real>(coeff * z * z);
+                    }
+                }
+            }
+
             static bool bDebugplr_coul = false;
             if(bDebugplr_coul) 
             {

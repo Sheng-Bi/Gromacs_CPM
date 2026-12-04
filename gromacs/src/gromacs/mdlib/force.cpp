@@ -51,6 +51,7 @@
 #include "gromacs/ewald/cpm_potential_control.h"
 #include "gromacs/ewald/ewald.h"
 #include "gromacs/ewald/long_range_correction.h"
+#include "gromacs/ewald/ewald_utils.h"
 #include "gromacs/ewald/pme.h"
 #include "gromacs/gmxlib/network.h"
 #include "gromacs/gmxlib/nrnb.h"
@@ -120,18 +121,23 @@ static void reduceEwaldThreadOuput(int nthreads, ewald_corr_thread_t* ewc_t)
 //
 // The predictor schedule applies newly determined charges at the next step.
 // GMX_CPM_LEGACY_Q_ORDER=1 enables an inconsistent ordering for diagnostics only.
-static bool cpmLegacyQOrder()
+static bool cpmLegacyQOrder(bool slab)
 {
-    static const bool legacy    = (getenv("GMX_CPM_LEGACY_Q_ORDER") != nullptr);
-    static bool       announced = false;
+    static const bool requested = (getenv("GMX_CPM_LEGACY_Q_ORDER") != nullptr);
+    const bool legacy = requested && !slab;
+    static bool announced = false;
     if (!announced)
     {
         announced = true;
+        if (requested && slab)
+        {
+            printf("CPM: ignoring GMX_CPM_LEGACY_Q_ORDER in 3DC to keep slab and pair forces consistent.\n");
+        }
         printf("CPM: reciprocal force pass uses the %s electrode charges "
                "(GMX_CPM_LEGACY_Q_ORDER %s)\n",
                legacy ? "NEWLY SOLVED (legacy, inconsistent with short-range)"
                       : "same charges as the short-range kernel (consistent)",
-               legacy ? "set" : "unset");
+               requested ? "set" : "unset");
         fflush(stdout);
     }
     return legacy;
@@ -143,7 +149,7 @@ static bool cpmLegacyQOrder()
 // two halves of the electrostatic force are self-consistent at q*(N).
 static bool cpmForcePassUsesSolved(const gmx_pme_t* pme)
 {
-    return cpmLegacyQOrder() || pme->cpmForceAfterSolve;
+    return cpmLegacyQOrder(pme->bEwald3DC) || pme->cpmForceAfterSolve;
 }
 
 // bisheng 2026 - checksum of an electrode charge vector at one point in the
@@ -239,6 +245,8 @@ void do_force_lowlevel(t_forcerec*                         fr,
     auto& forceWithVirial = forceOutputs->forceWithVirial();
 
     // bisheng 2025
+    matrix cpmEwaldBox;
+    EwaldBoxZScaler(*ir).scaleBox(box, cpmEwaldBox);
     // Step 1: Read inv_MatrixA.dat and MatrixA.dat
     static int nEleAtoms = fr->userint1;
     static double *inv_MatrixA = nullptr, *MatrixA = nullptr;
@@ -256,6 +264,18 @@ void do_force_lowlevel(t_forcerec*                         fr,
                 "CPM (Constant Potential Method) does not support domain decomposition.\n"
                 "Please run with -ntmpi 1 to disable MPI parallelism.\n"
                 "OpenMP parallelism (-ntomp N) is supported and recommended.");
+        }
+        if (ir->ewald_geometry == eewg3DC)
+        {
+            if (!EEL_PME(fr->ic->eeltype) || fr->pmedata == nullptr)
+            {
+                gmx_fatal(FARGS, "CPM slab electrostatics requires PME.");
+            }
+            if (fr->pmedata->bFEP_q)
+            {
+                gmx_fatal(FARGS, "CPM 3DC does not implement lambda-dependent electrode charge solving. "
+                          "The charge pass only constructs the state-A PME potential.");
+            }
         }
         bCheckedDD = true;
     }
@@ -475,6 +495,10 @@ void do_force_lowlevel(t_forcerec*                         fr,
                 FILE* fm = fopen("MatrixA.meta", "r");
                 if (!fm)
                 {
+                    if (ir->ewald_geometry == eewg3DC || fr->ic->epsilon_r != 1)
+                    {
+                        gmx_fatal(FARGS, "Cannot verify the CPM slab geometry or dielectric without MatrixA.meta. Rebuild the matrix in a fresh directory.");
+                    }
                     printf("\nWARNING: MatrixA.meta not found next to MatrixA.dat, so the cached\n"
                            "  electrode matrix cannot be checked against this run's settings.\n"
                            "  It is used as-is.  Delete MatrixA.dat and inv_MatrixA.dat to rebuild\n"
@@ -490,6 +514,7 @@ void do_force_lowlevel(t_forcerec*                         fr,
                 {
                     int    m_n = -1, m_3dc = -1, m_tf = 0;
                     double m_eta = 0, m_beta = 0, m_cut = 0, m_rtol = 0, m_geom = 0, m_tfl = 0, m_tfv = 0;
+                    double m_effectiveLz = -1, m_epsilon = 1;
                     double m_box[3] = { 0, 0, 0 };
                     char   key[64];
                     while (fscanf(fm, "%63s", key) == 1)
@@ -500,6 +525,8 @@ void do_force_lowlevel(t_forcerec*                         fr,
                         else if (!strcmp(key, "cutoff"))        { if (fscanf(fm, "%lf", &m_cut) != 1) break; }
                         else if (!strcmp(key, "ewald_rtol"))    { if (fscanf(fm, "%lf", &m_rtol) != 1) break; }
                         else if (!strcmp(key, "box"))           { if (fscanf(fm, "%lf %lf %lf", &m_box[0], &m_box[1], &m_box[2]) != 3) break; }
+                        else if (!strcmp(key, "ewaldLz")) { if (fscanf(fm, "%lf", &m_effectiveLz) != 1) break; }
+                        else if (!strcmp(key, "epsilon_r")) { if (fscanf(fm, "%lf", &m_epsilon) != 1) break; }
                         else if (!strcmp(key, "use3dc"))        { if (fscanf(fm, "%d", &m_3dc) != 1) break; }
                         else if (!strcmp(key, "geom_checksum")) { if (fscanf(fm, "%lf", &m_geom) != 1) break; }
                         else if (!strcmp(key, "thomas_fermi"))  { if (fscanf(fm, "%d", &m_tf) != 1) break; }
@@ -523,6 +550,16 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     const double tolParam = 1e-6, tolGeom = 1e-8;
                     const bool use3dc = (ir->ewald_geometry == eewg3DC);
 
+                    if (use3dc && m_effectiveLz < 0)
+                    {
+                        gmx_fatal(FARGS, "Legacy CPM slab matrix. Rebuild MatrixA.dat and inv_MatrixA.dat in a fresh directory.");
+                    }
+                    // Legacy 3D generators used the physical box and unit dielectric.
+                    if (rel(m_effectiveLz < 0 ? m_box[ZZ] : m_effectiveLz, cpmEwaldBox[ZZ][ZZ]) > tolParam
+                        || rel(m_epsilon, fr->ic->epsilon_r) > tolParam)
+                    {
+                        gmx_fatal(FARGS, "CPM matrix Ewald box or dielectric mismatch. Rebuild MatrixA.dat and inv_MatrixA.dat in a fresh directory.");
+                    }
                     // always fatal: a different system
                     if (m_n != nEleAtoms)
                     {
@@ -576,11 +613,10 @@ void do_force_lowlevel(t_forcerec*                         fr,
 
                     if (why[0] != '\0')
                     {
-                        if (chargeConstrained)
+                        if (chargeConstrained || use3dc)
                         {
                             gmx_fatal(FARGS, "CPM: cached MatrixA.dat was built at different settings:\n%s"
-                                      "This run is charge-constrained (userint3=1 or userint4=1), where sum(q) != 0\n"
-                                      "and the resulting matrix error does NOT cancel. Delete MatrixA.dat and\n"
+                                      "This run requires a matching charge-constraint or slab response. Delete MatrixA.dat and\n"
                                       "inv_MatrixA.dat to rebuild from the current MDP parameters.", why);
                         }
                         printf("\nWARNING: cached MatrixA.dat was built at different settings:\n%s"
@@ -609,6 +645,9 @@ void do_force_lowlevel(t_forcerec*                         fr,
                 nEleAtoms,
                 x,                              // electrode coords (first nEleAtoms)
                 box,
+                cpmEwaldBox[ZZ][ZZ],
+                ir->ePBC == epbcXYZ,
+                fr->ic->epsilon_r,
                 fr->pmedata->eta_per_atom.data(), // per-atom eta from userreal1 or electrode_eta.dat
                 fr->ic->ewaldcoeff_q,           // beta from ewald_rtol (nm^-1)
                 fr->ic->rcoulomb,               // cutoff (nm)
@@ -645,40 +684,25 @@ void do_force_lowlevel(t_forcerec*                         fr,
     }
     accumulateAndResetPsrCoul(nbv, md, psr_coul, nEleAtoms, nthreads);
 
-    //printf("ir->epsilon_r = %f\n",ir->epsilon_r);
-    if(ir->ewald_geometry == eewg3DC)
+    if (nEleAtoms > 0 && ir->ewald_geometry == eewg3DC)
     {
-        static double* pcorr_coul = nullptr;
-        if (pcorr_coul == nullptr)
+        const double origin = box[ZZ][ZZ] / 2.0;
+        const double volume = double(cpmEwaldBox[XX][XX]) * cpmEwaldBox[YY][YY] * cpmEwaldBox[ZZ][ZZ];
+        double liquidMoment = 0;
+        double liquidCharge = 0;
+#pragma omp parallel for reduction(+:liquidMoment,liquidCharge) num_threads(nthreads)
+        for (int i = nEleAtoms; i < md->homenr; ++i)
         {
-            pcorr_coul = (double*)calloc(nEleAtoms, sizeof(double));
+            liquidMoment += double(md->chargeA[i]) * (x[i][ZZ] - origin);
+            liquidCharge += md->chargeA[i];
         }
-
-        static double ONE_4pi_eps = ONE_4PI_EPS0/ir->epsilon_r; //fr->epsilon_r?
-        // bisheng 2026 - recomputed every step (was captured on the first step
-        // only, which silently broke any box change; matrix-free CG now supports
-        // a changing box, matrix modes are rejected at init when pcoupl is on)
-        const double boxZ = static_cast<double>(box[ZZ][ZZ]);
-        const double boxVolume = static_cast<double>(box[XX][XX] * box[YY][YY] * box[ZZ][ZZ]);
-        double ElectricField;
-        double ThreeDCZtemp1 = 0.0;
-        #pragma omp parallel for reduction(+:ThreeDCZtemp1) num_threads(nthreads)
-        for (int index = nEleAtoms; index < md->nr; index++)
+        fr->pmedata->cpmLiquidCharge = liquidCharge;
+        const double factor = 4 * M_PI * ONE_4PI_EPS0 * liquidMoment / (fr->ic->epsilon_r * volume);
+#pragma omp parallel for num_threads(nthreads)
+        for (int i = 0; i < nEleAtoms; ++i)
         {
-            ThreeDCZtemp1 += static_cast<double>(x[index][ZZ]) * static_cast<double>(md->chargeA[index]);
-            // printf("index=%d, z=%f, charge=%f, ThreeDCZtemp1=%f\n", index, x[index][ZZ], md->chargeA[index], ThreeDCZtemp1);
+            psr_coul[i] += static_cast<real>(factor * (x[i][ZZ] - origin));
         }
-        ElectricField = 4*M_PI*ONE_4pi_eps/boxVolume*ThreeDCZtemp1*ENM2DEBYE*DEBYE2ENM;
-        // printf("4*M_PI*ONE_4pi_eps/box= %f, ONE_4pi_eps=%f, box=%f, ElectricField = %f\n", 4*M_PI*ONE_4pi_eps/(box[XX][XX]*box[YY][YY]*box[ZZ][ZZ]), ONE_4pi_eps, box[XX][XX]*box[YY][YY]*box[ZZ][ZZ], ElectricField);	/* get phi_3dc if necessary */
-        
-		#pragma omp parallel for num_threads(nthreads)
-		for(int i=0;i<nEleAtoms;i++)
-		{
-			pcorr_coul[i] = (static_cast<double>(x[i][ZZ])-boxZ/2)*ElectricField;
-			// printf("i=%d, x=%f, y=%f, z=%f, Pot3dc=%f\n",i,x[i][XX],x[i][YY],x[i][ZZ],pcorr_coul[i]* 0.010364272);
-            psr_coul[i] += static_cast<real>(pcorr_coul[i]); // accumulate the potential correction
-            // printf("psr_coul[%d] = %f\n", i, psr_coul[i] * 0.010364272); // debug output
-		}
     }
 
     // // Step 3: Compute charges on the electrodes
@@ -817,72 +841,100 @@ void do_force_lowlevel(t_forcerec*                         fr,
 
         if (EEL_PME_EWALD(fr->ic->eeltype) || EVDW_PME(fr->ic->vdwtype))
         {
-            /* Calculate the Ewald surface force and energy contributions, when necessary */
-            if (haveEwaldSurfaceTerm)
+            const bool cpmSlab = fr->userint1 > 0 && ir->ewald_geometry == eewg3DC;
+            const bool extendedLag = fr->userint2 == 2 && fr->userreal3 > 0;
+            const bool correctAfterSolve = cpmSlab && !extendedLag
+                    && (computePmeOnCpu || useGpuPmeCpm) && fr->n_tpi == 0
+                    && cpmForcePassUsesSolved(fr->pmedata);
+
+            // Use the same charge vector as the force pass, before the predictor
+            // overwrites it. CPM runs on a single PP rank.
+            auto applyCorrections = [&](const real* chargeA)
             {
-                wallcycle_sub_start(wcycle, ewcsEWALD_CORRECTION);
-
-                if (fr->n_tpi > 0)
+                double sums[2] = {};
+                rvec   dipoles[2] = {};
+                const double* qForCorrection = nullptr;
+                const rvec* moments = mu_tot;
+                if (cpmSlab)
                 {
-                    gmx_fatal(FARGS,
-                              "TPI with PME currently only works in a 3D geometry with tin-foil "
-                              "boundary conditions");
-                }
-
-                // bisheng 2025, we need to update mu_tot, because we have computed charges on the electrode
-                // Note that we only update mu_tot[0][ZZ], because 1. we don't have (or use) md->chargeB in our case
-                // 2. we only need it for 3dc correction.
-                // if(ir->ewald_geometry == eewg3DC)
-                // {
-                //     double temp = 0.0;
-                //     for(int i = 0; i < nEleAtoms; i++)
-                //     {
-                //          temp += static_cast<double>(x[i][ZZ]*md->chargeA[i]);
-                //         //  printf("x[%d][ZZ]=%f, chargeA[%d]=%f, temp=%f\n", i, x[i][ZZ], i, md->chargeA[i], temp);
-                //     }
-                //     const_cast<rvec*>(mu_tot)[0][ZZ] += static_cast<real>(temp*ENM2DEBYE);
-                // }
-                // check mu_tot[0][ZZ]
-                // printf("mu_tot[0][ZZ] = %f\n", mu_tot[0][ZZ]);
-
-                int nthreads = fr->nthread_ewc;
-#pragma omp parallel for num_threads(nthreads) schedule(static)
-                for (int t = 0; t < nthreads; t++)
-                {
-                    try
+                    double mz[2] = {};
+                    for (int i = 0; i < md->homenr; ++i)
                     {
-                        ewald_corr_thread_t& ewc_t = fr->ewc_t[t];
-                        if (t > 0)
+                        sums[0] += chargeA[i];
+                        mz[0] += double(chargeA[i]) * x[i][ZZ];
+                        if (md->nChargePerturbed)
                         {
-                            clearEwaldThreadOutput(&ewc_t);
+                            sums[1] += md->chargeB[i];
+                            mz[1] += double(md->chargeB[i]) * x[i][ZZ];
                         }
-
-                        /* Threading is only supported with the Verlet cut-off
-                         * scheme and then only single particle forces (no
-                         * exclusion forces) are calculated, so we can store
-                         * the forces in the normal, single forceWithVirial->force_ array.
-                         */
-                        
-                        ewald_LRcorrection(md->homenr, cr, nthreads, t, *fr, *ir, md->chargeA,
-                                           md->chargeB, (md->nChargePerturbed != 0), x, box, mu_tot,
-                                           as_rvec_array(forceWithVirial.force_.data()),
-                                           &ewc_t.Vcorr_q, lambda[efptCOUL], &ewc_t.dvdl[efptCOUL]);
                     }
-                    GMX_CATCH_ALL_AND_EXIT_WITH_FATAL_ERROR
+                    if (!md->nChargePerturbed)
+                    {
+                        sums[1] = sums[0];
+                        mz[1] = mz[0];
+                    }
+                    dipoles[0][ZZ] = mz[0] * ENM2DEBYE;
+                    dipoles[1][ZZ] = mz[1] * ENM2DEBYE;
+                    qForCorrection = sums;
+                    moments = dipoles;
                 }
-                if (nthreads > 1)
+                /* Calculate the Ewald surface force and energy contributions, when necessary */
+                if (haveEwaldSurfaceTerm)
                 {
-                    reduceEwaldThreadOuput(nthreads, fr->ewc_t);
-                }
-                wallcycle_sub_stop(wcycle, ewcsEWALD_CORRECTION);
-            }
+                    wallcycle_sub_start(wcycle, ewcsEWALD_CORRECTION);
 
-            if (EEL_PME_EWALD(fr->ic->eeltype) && fr->n_tpi == 0)
+                    if (fr->n_tpi > 0)
+                    {
+                        gmx_fatal(FARGS,
+                                  "TPI with PME currently only works in a 3D geometry with tin-foil "
+                                  "boundary conditions");
+                    }
+
+                    const int nthreads = fr->nthread_ewc;
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+                    for (int t = 0; t < nthreads; t++)
+                    {
+                        try
+                        {
+                            ewald_corr_thread_t& ewc_t = fr->ewc_t[t];
+                            if (t > 0)
+                            {
+                                clearEwaldThreadOutput(&ewc_t);
+                            }
+
+                            /* Threading is only supported with the Verlet cut-off
+                             * scheme and then only single particle forces (no
+                             * exclusion forces) are calculated, so we can store
+                             * the forces in the normal, single forceWithVirial->force_ array.
+                             */
+                        
+                            ewald_LRcorrection(md->homenr, cr, nthreads, t, *fr, *ir, chargeA,
+                                               md->chargeB, (md->nChargePerturbed != 0), x, box, moments,
+                                               as_rvec_array(forceWithVirial.force_.data()),
+                                               &ewc_t.Vcorr_q, lambda[efptCOUL], &ewc_t.dvdl[efptCOUL],
+                                               qForCorrection);
+                        }
+                        GMX_CATCH_ALL_AND_EXIT_WITH_FATAL_ERROR
+                    }
+                    if (nthreads > 1)
+                    {
+                        reduceEwaldThreadOuput(nthreads, fr->ewc_t);
+                    }
+                    wallcycle_sub_stop(wcycle, ewcsEWALD_CORRECTION);
+                }
+
+                if (EEL_PME_EWALD(fr->ic->eeltype) && fr->n_tpi == 0)
+                {
+                    /* This is not in a subcounter because it takes a
+                       negligible and constant-sized amount of time */
+                    ewaldOutput.Vcorr_q += ewald_charge_correction(
+                            cr, fr, lambda[efptCOUL], cpmSlab ? cpmEwaldBox : box,
+                            &ewaldOutput.dvdl[efptCOUL], ewaldOutput.vir_q, qForCorrection);
+                }
+            };
+            if (!correctAfterSolve)
             {
-                /* This is not in a subcounter because it takes a
-                   negligible and constant-sized amount of time */
-                ewaldOutput.Vcorr_q += ewald_charge_correction(
-                        cr, fr, lambda[efptCOUL], box, &ewaldOutput.dvdl[efptCOUL], ewaldOutput.vir_q);
+                applyCorrections(md->chargeA);
             }
 
             if (computePmeOnCpu || useGpuPmeCpm)
@@ -1109,6 +1161,10 @@ void do_force_lowlevel(t_forcerec*                         fr,
                         pme_gpu_cpm_gather_potential(fr->pmedata, plrGpu.data(), nEleAtoms);
                         gmx_pme_cpm_solve_charges(fr->pmedata, cpmCoords, md->chargeA, box, plrGpu.data());
                         fr->pmedata->cpm_qSolved.assign(md->chargeA, md->chargeA + nEleAtoms);
+                        if (correctAfterSolve)
+                        {
+                            applyCorrections(md->chargeA);
+                        }
 
                         if (!extLagGpu)
                         {
@@ -1220,6 +1276,10 @@ void do_force_lowlevel(t_forcerec*                         fr,
                         static std::vector<real> qSolved;
                         cpmQTrace("solved", md->chargeA, nEleAtoms);
                         fr->pmedata->cpm_qSolved.assign(md->chargeA, md->chargeA + nEleAtoms);
+                        if (correctAfterSolve)
+                        {
+                            applyCorrections(md->chargeA);
+                        }
                         if (!cpmForcePassUsesSolved(fr->pmedata))
                         {
                             qSolved.assign(md->chargeA, md->chargeA + nEleAtoms);

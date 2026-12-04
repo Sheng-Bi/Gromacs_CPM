@@ -170,11 +170,8 @@ static double my_erfc(double x)
  * with periodic images in xy-plane.
  * bisheng 2025 - Modified to support per-atom eta
  * eta_ij = eta_i * eta_j / sqrt(eta_i^2 + eta_j^2)
- * bisheng 2026 - wrapZ: with ewald_geometry = 3d the cell is periodic in z as
- * well, so dz takes its minimum image (cutoff < box_z/2 is enforced by grompp,
- * so one z-image suffices). A slab (3DC) run keeps dz unwrapped, as before.
- * Found on a nanotube bonded across the z boundary: unwrapped dz gave per-atom
- * charges 1e-3 e off the (correct, z-wrapping) matrix-free solver.
+ * In xyz, dz takes its minimum image even with the slab surface correction.
+ * In xy with walls, the physical short-range calculation has no z images.
  */
 static void calc_matrix_real(int           nEleAtoms,
                              const rvec*   x,
@@ -988,6 +985,8 @@ static bool invert_matrix_gauss_jordan(int n, double* A, double* Ainv)
 static void save_matrix_meta(int          nEleAtoms,
                              const rvec*  x,
                              const matrix box,
+                             real         effectiveLz,
+                             real         epsilonR,
                              const real*  eta_per_atom,
                              real         ewaldcoeff_q,
                              real         cutoff,
@@ -1019,6 +1018,7 @@ static void save_matrix_meta(int          nEleAtoms,
     fprintf(f, "box %.12g %.12g %.12g\n",
             static_cast<double>(box[XX][XX]), static_cast<double>(box[YY][YY]),
             static_cast<double>(box[ZZ][ZZ]));
+    fprintf(f, "ewaldLz %.12g\nepsilon_r %.12g\n", double(effectiveLz), double(epsilonR));
     fprintf(f, "use3dc %d\n", use3dc ? 1 : 0);
     fprintf(f, "geom_checksum %.12g\n", geom);
     // Thomas-Fermi: a diagonal term, NOT annihilated by sum(q)=0, so any mismatch is fatal on load
@@ -1054,6 +1054,9 @@ static void save_matrix_to_file(const char* filename, int n, const double* matri
 void compute_cpm_matrix(int          nEleAtoms,
                         const rvec*  x,
                         const matrix box,
+                        real         effectiveLz,
+                        bool         periodicZ,
+                        real         epsilonR,
                         const real*  eta_per_atom,
                         real         ewaldcoeff_q,
                         real         cutoff,
@@ -1102,7 +1105,7 @@ void compute_cpm_matrix(int          nEleAtoms,
     const int matrixSize = nEleAtoms * nEleAtoms;
 
     // Get box dimensions (in nm, GROMACS native units)
-    double boxSize[3] = { box[XX][XX], box[YY][YY], box[ZZ][ZZ] };
+    double boxSize[3] = { box[XX][XX], box[YY][YY], effectiveLz };
     double volume = boxSize[XX] * boxSize[YY] * boxSize[ZZ];
     printf("  Box: %.3f x %.3f x %.3f nm, Volume: %.3f nm^3\n",
            boxSize[XX], boxSize[YY], boxSize[ZZ], volume);
@@ -1115,7 +1118,7 @@ void compute_cpm_matrix(int          nEleAtoms,
 
     // Compute each contribution (all in nm units)
     printf("  Computing real-space contribution...\n");
-    calc_matrix_real(nEleAtoms, x, boxSize, eta_per_atom, ewaldcoeff_q, cutoff, !use3dc, rReal.data());
+    calc_matrix_real(nEleAtoms, x, boxSize, eta_per_atom, ewaldcoeff_q, cutoff, periodicZ, rReal.data());
 
     printf("  Computing self-interaction contribution...\n");
     calc_matrix_self(nEleAtoms, eta_per_atom, ewaldcoeff_q, rSelf.data());
@@ -1123,7 +1126,7 @@ void compute_cpm_matrix(int          nEleAtoms,
     if (use3dc)
     {
         printf("  Computing 3DC slab correction...\n");
-        calc_matrix_slab(nEleAtoms, x, volume, boxSize[ZZ], rSlab.data());
+        calc_matrix_slab(nEleAtoms, x, volume, box[ZZ][ZZ], rSlab.data());
     }
 
     // bisheng 2025 - K-space method selection:
@@ -1148,7 +1151,7 @@ void compute_cpm_matrix(int          nEleAtoms,
     #pragma omp parallel for
     for (int i = 0; i < matrixSize; ++i)
     {
-        MatrixA[i] = (rReal[i] + rSelf[i] + rSlab[i] + rKspace[i]); // in unit of 1/nm
+        MatrixA[i] = (rReal[i] + rSelf[i] + rSlab[i] + rKspace[i]) / epsilonR; // in unit of 1/nm
     }
 
     // bisheng 2026 - Thomas-Fermi: diagonal 4*pi*l_TF^2/V_i (1/nm), the electron-gas
@@ -1180,7 +1183,7 @@ void compute_cpm_matrix(int          nEleAtoms,
         printf("  Saving inv_MatrixA.dat...\n");
         save_matrix_to_file("inv_MatrixA.dat", nEleAtoms, inv_MatrixA);
         printf("  Saving MatrixA.meta (provenance for the load-time check)...\n");
-        save_matrix_meta(nEleAtoms, x, box, eta_per_atom, ewaldcoeff_q, cutoff,
+        save_matrix_meta(nEleAtoms, x, box, effectiveLz, epsilonR, eta_per_atom, ewaldcoeff_q, cutoff,
                          ewald_rtol, use3dc, tf_diag != nullptr, tf_ltf_sum, tf_vol_sum);
 
         // Also save individual components for debugging

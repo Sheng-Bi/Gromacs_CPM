@@ -79,7 +79,8 @@ void ewald_LRcorrection(const int         numAtomsLocal,
                         rvec*             f,
                         real*             Vcorr_q,
                         real              lambda_q,
-                        real*             dvdlambda_q)
+                        real*             dvdlambda_q,
+                        const double*     forceQsum)
 {
     /* We need to correct only self interactions */
     const int start = (numAtomsLocal * thread) / numThreads;
@@ -91,6 +92,7 @@ void ewald_LRcorrection(const int         numAtomsLocal,
     real   Vself_q[2], Vdipole[2];
     rvec   mutot[2], dipcorrA, dipcorrB;
     real   L1_q, dipole_coeff;
+    const double* chargeSum = forceQsum ? forceQsum : fr.qsum;
     real   chargecorr[2] = { 0, 0 };
 
     /* Scale the Ewald unit cell when dimension z is not periodic */
@@ -138,9 +140,9 @@ void ewald_LRcorrection(const int         numAtomsLocal,
             for (int q = 0; q < (bHaveChargePerturbed ? 2 : 1); q++)
             {
                 /* Avoid charge corrections with near-zero net charge */
-                if (fabs(fr.qsum[q]) > 1e-4)
+                if (fabs(chargeSum[q]) > 1e-4)
                 {
-                    chargecorr[q] = 2 * dipole_coeff * fr.qsum[q];
+                    chargecorr[q] = 2 * dipole_coeff * chargeSum[q];
                 }
             }
             break;
@@ -176,7 +178,7 @@ void ewald_LRcorrection(const int         numAtomsLocal,
             }
             if (chargecorr[0] != 0 || chargecorr[1] != 0)
             {
-                f[i][ZZ] += (L1_q * chargecorr[0] * chargeA[i] + lambda_q * chargecorr[1]) * x[i][ZZ];
+                f[i][ZZ] += (L1_q * chargecorr[0] * chargeA[i] + lambda_q * chargecorr[1] * chargeB[i]) * x[i][ZZ];
             }
         }
     }
@@ -217,8 +219,9 @@ void ewald_LRcorrection(const int         numAtomsLocal,
                         {
                             sumQZ2 += qPtr[i] * x[i][ZZ] * x[i][ZZ];
                         }
-                        Vdipole[q] -= dipole_coeff * fr.qsum[q]
-                                      * (sumQZ2 + fr.qsum[q] * box[ZZ][ZZ] * box[ZZ][ZZ] / 12);
+                        const real length = forceQsum ? scaledBox[ZZ][ZZ] : box[ZZ][ZZ];
+                        Vdipole[q] -= dipole_coeff * chargeSum[q]
+                                      * (sumQZ2 + chargeSum[q] * length * length / 12);
                     }
                 }
             }
