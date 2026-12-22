@@ -42,6 +42,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <vector>
 
 #include <array>
 
@@ -892,6 +895,87 @@ static void launchGpuEndOfStepTasks(nonbonded_verlet_t*               nbv,
 }
 
 
+// Opt-in for bonded CPM electrodes: the Gaussian solver includes ALL
+// electrode pairs, while PME + the ordinary exclusion mask omits 1/r for
+// excluded pairs. Restore only that point term. Never enable bonded LJ.
+static void restoreCpmExcludedCoulomb(const gmx_localtop_t& top,
+                                      int n, const matrix box,
+                                      gmx::ArrayRef<const gmx::RVec> x,
+                                      const real* q, const interaction_const_t& ic,
+                                      const StepWorkload& work,
+                                      gmx::ForceWithVirial& out, gmx_enerdata_t* enerd)
+{
+    const auto& excl = top.excls;
+    GMX_RELEASE_ASSERT(excl.nr >= n, "Incomplete CPM electrode exclusion list");
+    if (work.doNeighborSearch)
+    {
+        for (int type : {F_LJ14, F_LJC14_Q, F_LJC_PAIRS_NB})
+        {
+            const auto& list = top.idef.il[type];
+            for (int k = 0; k < list.nr; k += 3)
+            {
+                if (list.iatoms[k + 1] < n && list.iatoms[k + 2] < n)
+                {
+                    gmx_fatal(FARGS, "CPM point-charge restoration does not support listed electrode pairs");
+                }
+            }
+        }
+    }
+    double energy = 0;
+    matrix virial = {};
+    for (int i = 0; i < n; ++i)
+    {
+        for (int l = excl.index[i]; l < excl.index[i + 1]; ++l)
+        {
+            const int j = excl.a[l];
+            if (j <= i || j >= n)
+            {
+                continue;
+            }
+            gmx::RVec dr;
+            real r2 = 0;
+            for (int d = 0; d < DIM; ++d)
+            {
+                dr[d] = x[i][d] - x[j][d];
+                dr[d] -= box[d][d] * std::round(dr[d] / box[d][d]);
+                r2 += dr[d] * dr[d];
+            }
+            if (r2 <= 0 || r2 >= ic.rcoulomb * ic.rcoulomb)
+            {
+                gmx_fatal(FARGS, "Excluded CPM pair %d %d must be within the Coulomb cutoff", i+1, j+1);
+            }
+            const real invR = 1 / std::sqrt(r2);
+            const real qq = ic.epsfac * q[i] * q[j];
+            energy += qq * (invR - ic.sh_ewald);
+            if (work.computeForces)
+            {
+                const real scale = qq * invR / r2;
+                for (int d = 0; d < DIM; ++d)
+                {
+                    const real f = scale * dr[d];
+                    out.force_[i][d] += f;
+                    out.force_[j][d] -= f;
+                    if (work.computeVirial)
+                    {
+                        for (int k = 0; k < DIM; ++k)
+                        {
+                            virial[k][d] -= 0.5 * dr[k] * f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (work.computeVirial)
+    {
+        out.addVirialContribution(virial);
+    }
+    if (work.computeEnergy)
+    {
+        enerd->term[F_COUL_RECIP] += energy;
+    }
+}
+
 void do_force(FILE*                               fplog,
               const t_commrec*                    cr,
               const gmx_multisim_t*               ms,
@@ -1639,6 +1723,24 @@ void do_force(FILE*                               fplog,
         Nbnxm::gpu_cpm_collect_psr(nbv->gpu_nbv, nbv->nbat.get());
     }
 
+    static const bool restoreExcluded = std::getenv("GMX_CPM_RESTORE_EXCLUDED") != nullptr
+                                        && std::strcmp(std::getenv("GMX_CPM_RESTORE_EXCLUDED"), "1") == 0;
+    const bool restoreCpm = restoreExcluded && fr->userint1 > 0 && fr->userint2 == 2;
+    std::vector<real> qBeforeSolve;
+    if (restoreCpm)
+    {
+        if (DOMAINDECOMP(cr) || inputrec->ePBC != epbcXYZ || TRICLINIC(box)
+            || fr->userint1 > mdatoms->homenr || !fr->pmedata)
+        {
+            gmx_fatal(FARGS, "CPM point-charge restoration requires one rank and rectangular XYZ PME");
+        }
+        // Match the charges on the actual point-Coulomb nonbonded pass.
+        if (!cpmForceAfterSolve)
+        {
+            qBeforeSolve.assign(mdatoms->chargeA, mdatoms->chargeA + fr->userint1);
+        }
+    }
+
     /* Compute the bonded and non-bonded energies and optionally forces */
     do_force_lowlevel(fr, inputrec, &(top->idef), cr, ms, nrnb, wcycle, mdatoms, x, hist, &forceOut, enerd,
                       fcd, box, lambda.data(), graph, fr->mu_tot, stepWork, ddBalanceRegionHandler);
@@ -1932,6 +2034,14 @@ void do_force(FILE*                               fplog,
 
     launchGpuEndOfStepTasks(nbv, fr->gpuBonded, fr->pmedata, enerd, *runScheduleWork,
                             simulationWork.useGpuNonbonded, useGpuPmeOnThisRank, step, wcycle);
+
+    if (restoreCpm)
+    {
+        const auto& q = cpmForceAfterSolve ? gmx_pme_cpm_solved_charges(fr->pmedata) : qBeforeSolve;
+        GMX_RELEASE_ASSERT(int(q.size()) == fr->userint1, "Missing CPM force-pass charges");
+        restoreCpmExcludedCoulomb(*top, fr->userint1, box, x.unpaddedConstArrayRef(),
+                                  q.data(), *fr->ic, stepWork, forceOut.forceWithVirial(), enerd);
+    }
 
     if (DOMAINDECOMP(cr))
     {

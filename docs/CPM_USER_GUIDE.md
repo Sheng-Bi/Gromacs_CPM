@@ -559,3 +559,16 @@ not a validation of every material model or production ensemble. See
 [`tests/paper2026/cpm_testsuite/README.md`](../tests/paper2026/cpm_testsuite/README.md)
 for case details. Paper-specific numerical and figure reproduction additionally
 requires the companion dataset; see [REPRODUCING.md](REPRODUCING.md).
+
+### Bonded mobile electrodes
+
+The matrix-free solver includes electrode pairs even when the nonbonded topology
+excludes bonded neighbours. For single-rank rectangular XYZ PME without listed
+electrode pairs, `GMX_CPM_RESTORE_EXCLUDED=1` restores the excluded electrode
+point-Coulomb contribution to forces, energy and virial. The existing Gaussian
+correction still acts on these pairs. This opt-in leaves all LJ exclusions intact.
+The correction requires excluded pairs to be inside the Coulomb cutoff.
+It is disabled by default for compatibility. It does not change ordinary fixed-charge MD.
+Do not enable this for topologies with explicit electrode 1–4 pair terms or
+a separate electrostatic replacement. The standard GROMACS potential energy
+is not the full constant-potential thermodynamic potential.
