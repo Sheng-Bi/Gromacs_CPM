@@ -1149,21 +1149,23 @@ void gmx_pme_calc_Aq_kspace(gmx_pme_t*                     pme,
 
 // bisheng 2025 - Build neighbor list for electrode short-range interactions
 // Uses buffer distance so list can be reused for many MD steps
-// bisheng 2025 - Modified to use per-atom eta
 static void build_electrode_nlist(gmx_pme_t*                     pme,
                                   gmx::ArrayRef<const gmx::RVec> x_electrode,
                                   int                            nEleAtoms,
                                   const matrix                   box,
-                                  real                           beta,
                                   real                           rcoulomb,
                                   int                            nthreads)
 {
     g_cpmNlistGen++; // bisheng 2026 - the device copy of the CSR list is now stale
-    // Uses pme->eta_per_atom for per-atom eta values
+    pme->sr_coeff_x.clear();
+    pme->sr_list_cutoff = rcoulomb;
+    for (int k = 0; k < DIM; ++k)
+    {
+        pme->sr_list_box[k] = box[k][k];
+    }
     const real buffer   = 0.2;  // Buffer distance (nm) - list valid until atoms move this far
     const real rc_list  = rcoulomb + buffer;  // Neighbor list cutoff
     const real rc_list2 = rc_list * rc_list;
-    const real rc2      = rcoulomb * rcoulomb;
 
     const real boxx = box[XX][XX];
     const real boxy = box[YY][YY];
@@ -1225,7 +1227,6 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
     pme->sr_nlist_coeff.resize(total_pairs);
 
     // Second pass: fill neighbor list and precompute coefficients (parallel)
-    // bisheng 2025 - Use per-atom eta to compute eta_ij for each pair
     #pragma omp parallel for num_threads(nthreads)
     for (int i = 0; i < nEleAtoms; i++)
     {
@@ -1233,8 +1234,6 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
         const real xi = x_electrode[i][XX];
         const real yi = x_electrode[i][YY];
         const real zi = x_electrode[i][ZZ];
-        const real eta_i  = pme->eta_per_atom[i];
-        const real eta_i2 = eta_i * eta_i;
 
         for (int j = 0; j < nEleAtoms; j++)
         {
@@ -1254,30 +1253,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
             real r2 = dx * dx + dy * dy + dz * dz;
             if (r2 < rc_list2 && r2 > 1e-14)
             {
-                pme->sr_nlist_col_idx[idx] = j;
-
-                // Precompute coefficient only if within actual cutoff
-                if (r2 < rc2)
-                {
-                    real r     = std::sqrt(r2);
-                    real inv_r = 1.0 / r;
-                    real term1 = std::erfc(beta * r) * inv_r;
-
-                    // Compute combined eta_ij = eta_i * eta_j / sqrt(eta_i^2 + eta_j^2)
-                    // For same eta: eta_ij = eta/sqrt(2), matching MetalWalls
-                    const real eta_j  = pme->eta_per_atom[j];
-                    const real eta_j2 = eta_j * eta_j;
-                    const real eta_ij = (eta_i * eta_j) / std::sqrt(eta_i2 + eta_j2);
-
-                    real term2 = std::erfc(eta_ij * r) * inv_r;
-                    pme->sr_nlist_coeff[idx] = (term1 - term2) / pme->epsilon_r;
-                }
-                else
-                {
-                    // Pair is in buffer zone - coefficient is 0 (beyond cutoff)
-                    pme->sr_nlist_coeff[idx] = 0.0;
-                }
-                idx++;
+                pme->sr_nlist_col_idx[idx++] = j;
             }
         }
     }
@@ -1290,11 +1266,21 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
 // bisheng 2025 - Check if neighbor list needs rebuild
 static gmx_bool check_nlist_needs_rebuild(gmx_pme_t*                     pme,
                                           gmx::ArrayRef<const gmx::RVec> x_electrode,
-                                          int                            nEleAtoms)
+                                          int                            nEleAtoms,
+                                          const matrix                   box,
+                                          real                           rcoulomb)
 {
-    if (!pme->sr_nlist_valid || pme->sr_nlist_x_ref.empty())
+    if (!pme->sr_nlist_valid || int(pme->sr_nlist_x_ref.size()) != nEleAtoms
+        || rcoulomb != pme->sr_list_cutoff)
     {
         return TRUE;
+    }
+    for (int k = 0; k < DIM; ++k)
+    {
+        if (box[k][k] != pme->sr_list_box[k])
+        {
+            return TRUE;
+        }
     }
 
     // Check max displacement - if any atom moved more than buffer/2, rebuild
@@ -1315,6 +1301,66 @@ static gmx_bool check_nlist_needs_rebuild(gmx_pme_t*                     pme,
     return FALSE;
 }
 
+
+// Reuse A during a solve, even when several A*q products are requested.
+// A step number alone cannot distinguish multiple configurations at one step.
+// Gaussian widths and periodicity are fixed for the lifetime of the PME object.
+static void prepare_electrode_sr(gmx_pme_t* pme, gmx::ArrayRef<const gmx::RVec> x,
+                                 int n, const matrix box, real beta, real cutoff, int nthreads)
+{
+    if (check_nlist_needs_rebuild(pme, x, n, box, cutoff))
+    {
+        build_electrode_nlist(pme, x, n, box, cutoff, nthreads);
+    }
+    bool changed = int(pme->sr_coeff_x.size()) != n || beta != pme->sr_coeff_beta
+                   || pme->epsilon_r != pme->sr_coeff_epsilon;
+    for (int i = 0; !changed && i < n; ++i)
+    {
+        for (int k = 0; k < DIM; ++k)
+        {
+            changed |= x[i][k] != pme->sr_coeff_x[i][k];
+        }
+    }
+    if (!changed)
+    {
+        return;
+    }
+    pme->sr_coeff_x.resize(n);
+    const real cutoff2 = cutoff * cutoff;
+    #pragma omp parallel for num_threads(nthreads)
+    for (int i = 0; i < n; ++i)
+    {
+        pme->sr_coeff_x[i] = x[i];
+        const real a = pme->eta_per_atom[i];
+        for (int idx = pme->sr_nlist_row_ptr[i]; idx < pme->sr_nlist_row_ptr[i + 1]; ++idx)
+        {
+            const int j = pme->sr_nlist_col_idx[idx];
+            real r2 = 0;
+            for (int k = 0; k < DIM; ++k)
+            {
+                real delta = x[j][k] - x[i][k];
+                if (k != ZZ || pme->cpmPeriodicZ)
+                {
+                    delta -= box[k][k] * std::round(delta / box[k][k]);
+                }
+                r2 += delta * delta;
+            }
+            real coeff = 0;
+            if (r2 > 1e-14 && r2 < cutoff2)
+            {
+                const real b = pme->eta_per_atom[j];
+                const real eta = a * b / std::sqrt(a * a + b * b);
+                const real r = std::sqrt(r2);
+                coeff = (std::erfc(beta * r) - std::erfc(eta * r)) / (r * pme->epsilon_r);
+            }
+            pme->sr_nlist_coeff[idx] = coeff;
+        }
+    }
+    pme->sr_coeff_beta = beta;
+    pme->sr_coeff_epsilon = pme->epsilon_r;
+    pme->sr_coeff_upload = true;
+}
+
 // bisheng 2025 - Matrix-free CG: compute short-range electrode-electrode potential
 // Uses neighbor list for efficiency - list is built once and reused for many MD steps
 // Uses pme->eta_per_atom for per-atom eta values
@@ -1333,10 +1379,7 @@ void gmx_pme_calc_Aq_sr(gmx_pme_t*                     pme,
     (void)epsilon_r;  // Unused - kept for API compatibility
 
     // Check if neighbor list needs rebuild
-    if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
-    {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
-    }
+    prepare_electrode_sr(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
 
     // Use neighbor list for efficient A*q computation
     // phi_sr[i] = sum_j coeff[i,j] * q[j]
@@ -1386,9 +1429,9 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
     // bisheng 2026 - the Extended-Lagrangian ordering computes forces BEFORE the
     // first Aq_sr call of the run, so the neighbor list may not exist yet.
     // Apply the same rebuild check as gmx_pme_calc_Aq_sr.
-    if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
+    if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms, box, rcoulomb))
     {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, pme->ewaldcoeff_q, rcoulomb, nthreads);
+        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, rcoulomb, nthreads);
     }
 
     // Use thread-local force buffers to avoid race conditions
@@ -1450,18 +1493,12 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                     const real two_eta_ij = 2.0 * eta_ij;
                     const real eta_ij_sq  = eta_ij * eta_ij;
 
-                    // Compute force magnitude: -d/dr[-erfc(eta_ij*r)/r]
-                    // SIMD kernel + PME already gives 1/r, we need to correct to erf(eta_ij*r)/r
-                    // Correction potential: -erfc(eta_ij*r)/r
-                    // Force = -d/dr[-erfc(eta_ij*r)/r] = -2*eta_ij/sqrt(pi)*exp(-eta_ij^2*r^2)/r - erfc(eta_ij*r)/r^2
-                    real exp_eta_ij2 = std::exp(-eta_ij_sq * r2);
-                    real erfc_eta_ij = std::erfc(eta_ij * r);
-
-                    real f_mag = - two_eta_ij * inv_sqrt_pi * exp_eta_ij2 * inv_r - erfc_eta_ij * inv_r2;
-
-                    // Force on i from j: F_i = q_i * q_j * f_mag * r_hat
-                    // r_hat = (r_j - r_i) / r = (dx, dy, dz) / r
-                    real fscal = coulomb_factor * qi * qj * f_mag * inv_r;
+                    // dx = x_j - x_i, so F_i = +U'(r) dx/r.
+                    // For U = -erfc(eta*r)/r this attracts like charges,
+                    // reducing the point-charge repulsion.
+                    const real derivative = two_eta_ij * inv_sqrt_pi * std::exp(-eta_ij_sq * r2) * inv_r
+                                            + std::erfc(eta_ij * r) * inv_r2;
+                    const real fscal = coulomb_factor * qi * qj * derivative * inv_r;
 
                     // Add force to i
                     f_thread[i][XX] += fscal * dx;
@@ -1739,15 +1776,18 @@ static bool cpm_gpu_cg_prepare(gmx_pme_t*                     pme,
     {
         return false;
     }
-    if (check_nlist_needs_rebuild(pme, x_electrode, nEleAtoms))
-    {
-        build_electrode_nlist(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
-    }
+    prepare_electrode_sr(pme, x_electrode, nEleAtoms, box, beta, rcoulomb, nthreads);
     if (g_cpmNlistGenUploaded != g_cpmNlistGen)
     {
         cpm_gpu_cg_set_nlist(pme->sr_nlist_row_ptr.data(), pme->sr_nlist_col_idx.data(),
                              pme->sr_nlist_coeff.data(), nEleAtoms, pme->sr_nlist_row_ptr[nEleAtoms]);
         g_cpmNlistGenUploaded = g_cpmNlistGen;
+        pme->sr_coeff_upload = false;
+    }
+    else if (pme->sr_coeff_upload)
+    {
+        cpm_gpu_cg_set_coefficients(pme->sr_nlist_coeff.data(), pme->sr_nlist_row_ptr[nEleAtoms]);
+        pme->sr_coeff_upload = false;
     }
     static std::vector<real> z, selfCoef;
     z.resize(nEleAtoms);

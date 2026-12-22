@@ -403,6 +403,14 @@ void cpm_gpu_cg_set_nlist(const int* rowPtr, const int* colIdx, const real* coef
     if (nnz > 0)
     {
         CPM_CU_CHECK(cudaMemcpy(g.colIdx, colIdx, nnz * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    cpm_gpu_cg_set_coefficients(coef, nnz);
+}
+
+void cpm_gpu_cg_set_coefficients(const real* coef, int nnz)
+{
+    if (nnz > 0)
+    {
         CPM_CU_CHECK(cudaMemcpy(g.coef, coef, nnz * sizeof(float), cudaMemcpyHostToDevice));
     }
 }

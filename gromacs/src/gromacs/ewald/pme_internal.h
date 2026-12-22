@@ -548,6 +548,13 @@ struct gmx_pme_t
     std::vector<int>  sr_nlist_col_idx;   // Column indices (neighbor atom j)
     std::vector<real> sr_nlist_coeff;     // Precomputed: erfc(beta*r)/r - erfc(eta_scale*r)/r
     std::vector<gmx::RVec> sr_nlist_x_ref; // Reference positions for rebuild check
+    // The buffered indices and the coefficients have different lifetimes.
+    gmx::RVec sr_list_box = {0, 0, 0};
+    real sr_list_cutoff = 0;
+    std::vector<gmx::RVec> sr_coeff_x;
+    real sr_coeff_beta = 0;
+    real sr_coeff_epsilon = 0;
+    bool sr_coeff_upload = false;
     real sr_nlist_buffer;                 // Buffer distance for neighbor list (nm)
     gmx_bool sr_nlist_valid;              // Is neighbor list valid?
 };

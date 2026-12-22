@@ -28,6 +28,10 @@ GPU_FUNC_QUALIFIER void cpm_gpu_cg_set_nlist(const int* GPU_FUNC_ARGUMENT(rowPtr
                                              int GPU_FUNC_ARGUMENT(n),
                                              int GPU_FUNC_ARGUMENT(nnz)) GPU_FUNC_TERM;
 
+// Update only the values when the buffered sparsity pattern is unchanged.
+GPU_FUNC_QUALIFIER void cpm_gpu_cg_set_coefficients(const real* GPU_FUNC_ARGUMENT(coef),
+                                                   int GPU_FUNC_ARGUMENT(nnz)) GPU_FUNC_TERM;
+
 /*! \brief Per-step data: z (box-centred, nm), self coefficient, TF diagonal (nullptr if none),
  *         3DC prefactor 4 pi / V (0 when not slab), and the k-space unit factors. */
 GPU_FUNC_QUALIFIER void cpm_gpu_cg_set_step(const real* GPU_FUNC_ARGUMENT(z),
