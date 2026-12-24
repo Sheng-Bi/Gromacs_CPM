@@ -495,7 +495,7 @@ void do_force_lowlevel(t_forcerec*                         fr,
                 FILE* fm = fopen("MatrixA.meta", "r");
                 if (!fm)
                 {
-                    if (ir->ewald_geometry == eewg3DC || fr->ic->epsilon_r != 1)
+                    if (TRICLINIC(box) || ir->ewald_geometry == eewg3DC || fr->ic->epsilon_r != 1)
                     {
                         gmx_fatal(FARGS, "Cannot verify the CPM slab geometry or dielectric without MatrixA.meta. Rebuild the matrix in a fresh directory.");
                     }
@@ -516,6 +516,8 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     double m_eta = 0, m_beta = 0, m_cut = 0, m_rtol = 0, m_geom = 0, m_tfl = 0, m_tfv = 0;
                     double m_effectiveLz = -1, m_epsilon = 1;
                     double m_box[3] = { 0, 0, 0 };
+                    double tilt[3] = {};
+                    int savedPeriodicZ = -1;
                     char   key[64];
                     while (fscanf(fm, "%63s", key) == 1)
                     {
@@ -525,6 +527,13 @@ void do_force_lowlevel(t_forcerec*                         fr,
                         else if (!strcmp(key, "cutoff"))        { if (fscanf(fm, "%lf", &m_cut) != 1) break; }
                         else if (!strcmp(key, "ewald_rtol"))    { if (fscanf(fm, "%lf", &m_rtol) != 1) break; }
                         else if (!strcmp(key, "box"))           { if (fscanf(fm, "%lf %lf %lf", &m_box[0], &m_box[1], &m_box[2]) != 3) break; }
+                        else if (!strcmp(key, "tilt"))
+                        {
+                            if (fscanf(fm, "%lf %lf %lf %d", &tilt[0], &tilt[1], &tilt[2], &savedPeriodicZ) != 4)
+                            {
+                                gmx_fatal(FARGS, "Incomplete CPM cell metadata");
+                            }
+                        }
                         else if (!strcmp(key, "ewaldLz")) { if (fscanf(fm, "%lf", &m_effectiveLz) != 1) break; }
                         else if (!strcmp(key, "epsilon_r")) { if (fscanf(fm, "%lf", &m_epsilon) != 1) break; }
                         else if (!strcmp(key, "use3dc"))        { if (fscanf(fm, "%d", &m_3dc) != 1) break; }
@@ -550,6 +559,12 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     const double tolParam = 1e-6, tolGeom = 1e-8;
                     const bool use3dc = (ir->ewald_geometry == eewg3DC);
 
+                    if (rel(tilt[0], box[YY][XX]) > tolParam || rel(tilt[1], box[ZZ][XX]) > tolParam
+                        || rel(tilt[2], box[ZZ][YY]) > tolParam
+                        || (savedPeriodicZ >= 0 && savedPeriodicZ != int(ir->ePBC == epbcXYZ)))
+                    {
+                        gmx_fatal(FARGS, "CPM matrix tilt or periodicity mismatch. Rebuild in a fresh directory.");
+                    }
                     if (use3dc && m_effectiveLz < 0)
                     {
                         gmx_fatal(FARGS, "Legacy CPM slab matrix. Rebuild MatrixA.dat and inv_MatrixA.dat in a fresh directory.");
@@ -949,7 +964,7 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     {
                         pme_flags |= GMX_PME_CALC_F;
                     }
-                    if (stepWork.computeVirial)
+                    if (stepWork.computeVirial || stepWork.computeEnergy)
                     {
                         pme_flags |= GMX_PME_CALC_ENER_VIR;
                     }

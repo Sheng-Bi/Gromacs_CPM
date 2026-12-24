@@ -549,7 +549,7 @@ struct gmx_pme_t
     std::vector<real> sr_nlist_coeff;     // Precomputed: erfc(beta*r)/r - erfc(eta_scale*r)/r
     std::vector<gmx::RVec> sr_nlist_x_ref; // Reference positions for rebuild check
     // The buffered indices and the coefficients have different lifetimes.
-    gmx::RVec sr_list_box = {0, 0, 0};
+    matrix sr_list_box = {};
     real sr_list_cutoff = 0;
     std::vector<gmx::RVec> sr_coeff_x;
     real sr_coeff_beta = 0;

@@ -44,6 +44,7 @@
 // bisheng 2025 - Internal CPM matrix calculation implementation
 
 #include "cpm_matrix.h"
+#include "cpm_pbc.h"
 
 #include <cmath>
 #include <cstdio>
@@ -175,7 +176,7 @@ static double my_erfc(double x)
  */
 static void calc_matrix_real(int           nEleAtoms,
                              const rvec*   x,
-                             const double* boxSize,
+                             const matrix  box,
                              const real*   eta_per_atom,
                              double        beta,
                              double        cutoff,
@@ -184,45 +185,32 @@ static void calc_matrix_real(int           nEleAtoms,
 {
     const double cutoff2 = cutoff * cutoff;
 
-    // Periodic image ratios for xy-plane (9 images)
-    const int nImages = 9;
-    const double ratio[9][2] = {
-        {0, 0}, {0, 1}, {0, -1}, {1, 0}, {1, 1}, {1, -1}, {-1, 0}, {-1, 1}, {-1, -1}
-    };
-
     #pragma omp parallel for schedule(dynamic)
     for (int i = 0; i < nEleAtoms; ++i)
     {
         const double eta_i = eta_per_atom[i];
         const double eta_i2 = eta_i * eta_i;
 
-        for (int img = 0; img < nImages; ++img)
+        for (int j = 0; j < nEleAtoms; ++j)
         {
-            for (int j = 0; j < nEleAtoms; ++j)
+            double dx = double(x[i][XX]) - x[j][XX];
+            double dy = double(x[i][YY]) - x[j][YY];
+            double dz = double(x[i][ZZ]) - x[j][ZZ];
+            cpmImage(box, wrapZ, cutoff, dx, dy, dz);
+            double r2 = dx * dx + dy * dy + dz * dz;
+
+            if (r2 < cutoff2 && r2 > 1e-14)
             {
-                double dx = x[i][XX] - (x[j][XX] + boxSize[XX] * ratio[img][0]);
-                double dy = x[i][YY] - (x[j][YY] + boxSize[YY] * ratio[img][1]);
-                double dz = x[i][ZZ] - x[j][ZZ];
-                if (wrapZ)
-                {
-                    dz -= boxSize[ZZ] * std::round(dz / boxSize[ZZ]);
-                }
-                double r2 = dx * dx + dy * dy + dz * dz;
+                double r = std::sqrt(r2);
 
-                if (r2 < cutoff2 && r2 > 1e-14)
-                {
-                    double r = std::sqrt(r2);
+                // Compute combined eta_ij = eta_i * eta_j / sqrt(eta_i^2 + eta_j^2)
+                // For same eta: eta_ij = eta/sqrt(2), matching MetalWalls
+                const double eta_j = eta_per_atom[j];
+                const double eta_j2 = eta_j * eta_j;
+                const double eta_ij = (eta_i * eta_j) / std::sqrt(eta_i2 + eta_j2);
 
-                    // Compute combined eta_ij = eta_i * eta_j / sqrt(eta_i^2 + eta_j^2)
-                    // For same eta: eta_ij = eta/sqrt(2), matching MetalWalls
-                    const double eta_j = eta_per_atom[j];
-                    const double eta_j2 = eta_j * eta_j;
-                    const double eta_ij = (eta_i * eta_j) / std::sqrt(eta_i2 + eta_j2);
-
-                    double val = (my_erfc(beta * r) - my_erfc(eta_ij * r)) / r;
-                    #pragma omp atomic
-                    rReal[i * nEleAtoms + j] += val;
-                }
+                double val = (my_erfc(beta * r) - my_erfc(eta_ij * r)) / r;
+                rReal[i * nEleAtoms + j] += val;
             }
         }
     }
@@ -345,7 +333,8 @@ static void auto_kmax(const double* boxSize, double beta, int natoms, double acc
  *
  * Using: cos(k·(ri-rj)) = cos(k·ri)*cos(k·rj) + sin(k·ri)*sin(k·rj)
  */
-static void calc_matrix_kspace_optimized(int           nEleAtoms,
+static void calc_matrix_kspace_optimized(const matrix  box,
+                                         int           nEleAtoms,
                                          const rvec*   x,
                                          const double* boxSize,
                                          double        volume,
@@ -414,7 +403,11 @@ static void calc_matrix_kspace_optimized(int           nEleAtoms,
             sn[dim][0][i] = 0.0;
 
             // Use direct std::cos/std::sin for all k values (more accurate than recurrence)
-            double base_arg = unitk[dim] * x[i][dim];
+            // Fractional coordinates solve H^T s = x (box vectors are rows).
+            const double sz = x[i][ZZ] / boxSize[ZZ];
+            const double sy = (x[i][YY] - sz * box[ZZ][YY]) / boxSize[YY];
+            const double sx = (x[i][XX] - sy * box[YY][XX] - sz * box[ZZ][XX]) / boxSize[XX];
+            const double base_arg = 2.0 * c_pi * (dim == XX ? sx : dim == YY ? sy : sz);
             for (int k = 1; k <= kmax[dim]; ++k)
             {
                 double arg = k * base_arg;
@@ -433,95 +426,21 @@ static void calc_matrix_kspace_optimized(int           nEleAtoms,
     };
     std::vector<KVector> kvecs;
 
-    // Generate all k-vectors (excluding k=0)
-    // (k,0,0), (0,l,0), (0,0,m)
-    for (int m = 1; m <= kxmax; ++m)
+    // Solve H g = 2 pi n. Only simultaneous inversion leaves |g| invariant
+    // in a skew cell, so compute a separate weight for each signed mode.
+    for (int k = 0; k <= kxmax; ++k)
     {
-        double sqk = (m * unitk[XX]) * (m * unitk[XX]);
-        if (sqk <= gsqmx)
+        const double gx = unitk[XX] * k;
+        for (int l = (k == 0 ? 0 : -kymax); l <= kymax; ++l)
         {
-            kvecs.push_back({m, 0, 0, preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk});
-        }
-    }
-    for (int m = 1; m <= kymax; ++m)
-    {
-        double sqk = (m * unitk[YY]) * (m * unitk[YY]);
-        if (sqk <= gsqmx)
-        {
-            kvecs.push_back({0, m, 0, preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk});
-        }
-    }
-    for (int m = 1; m <= kzmax; ++m)
-    {
-        double sqk = (m * unitk[ZZ]) * (m * unitk[ZZ]);
-        if (sqk <= gsqmx)
-        {
-            kvecs.push_back({0, 0, m, preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk});
-        }
-    }
-
-    // (k,l,0)
-    for (int k = 1; k <= kxmax; ++k)
-    {
-        for (int l = 1; l <= kymax; ++l)
-        {
-            double sqk = (k * unitk[XX]) * (k * unitk[XX]) + (l * unitk[YY]) * (l * unitk[YY]);
-            if (sqk <= gsqmx)
+            const double gy = (2 * c_pi * l - box[YY][XX] * gx) / boxSize[YY];
+            for (int m = (k == 0 && l == 0 ? 1 : -kzmax); m <= kzmax; ++m)
             {
-                double ug = preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk;
-                kvecs.push_back({k, l, 0, ug});
-                kvecs.push_back({k, -l, 0, ug});
-            }
-        }
-    }
-
-    // (0,l,m)
-    for (int l = 1; l <= kymax; ++l)
-    {
-        for (int m = 1; m <= kzmax; ++m)
-        {
-            double sqk = (l * unitk[YY]) * (l * unitk[YY]) + (m * unitk[ZZ]) * (m * unitk[ZZ]);
-            if (sqk <= gsqmx)
-            {
-                double ug = preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk;
-                kvecs.push_back({0, l, m, ug});
-                kvecs.push_back({0, l, -m, ug});
-            }
-        }
-    }
-
-    // (k,0,m)
-    for (int k = 1; k <= kxmax; ++k)
-    {
-        for (int m = 1; m <= kzmax; ++m)
-        {
-            double sqk = (k * unitk[XX]) * (k * unitk[XX]) + (m * unitk[ZZ]) * (m * unitk[ZZ]);
-            if (sqk <= gsqmx)
-            {
-                double ug = preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk;
-                kvecs.push_back({k, 0, m, ug});
-                kvecs.push_back({k, 0, -m, ug});
-            }
-        }
-    }
-
-    // (k,l,m) - all combinations
-    for (int k = 1; k <= kxmax; ++k)
-    {
-        for (int l = 1; l <= kymax; ++l)
-        {
-            for (int m = 1; m <= kzmax; ++m)
-            {
-                double sqk = (k * unitk[XX]) * (k * unitk[XX])
-                           + (l * unitk[YY]) * (l * unitk[YY])
-                           + (m * unitk[ZZ]) * (m * unitk[ZZ]);
+                const double gz = (2 * c_pi * m - box[ZZ][XX] * gx - box[ZZ][YY] * gy) / boxSize[ZZ];
+                const double sqk = gx * gx + gy * gy + gz * gz;
                 if (sqk <= gsqmx)
                 {
-                    double ug = preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk;
-                    kvecs.push_back({k, l, m, ug});
-                    kvecs.push_back({k, -l, m, ug});
-                    kvecs.push_back({k, l, -m, ug});
-                    kvecs.push_back({k, -l, -m, ug});
+                    kvecs.push_back({k, l, m, preu * std::exp(-0.25 * sqk * beta_sq_inv) / sqk});
                 }
             }
         }
@@ -992,6 +911,7 @@ static void save_matrix_meta(int          nEleAtoms,
                              real         cutoff,
                              real         ewald_rtol,
                              bool         use3dc,
+                             bool         periodicZ,
                              bool         tf_on,
                              double       tf_ltf_sum,
                              double       tf_vol_sum)
@@ -1018,6 +938,8 @@ static void save_matrix_meta(int          nEleAtoms,
     fprintf(f, "box %.12g %.12g %.12g\n",
             static_cast<double>(box[XX][XX]), static_cast<double>(box[YY][YY]),
             static_cast<double>(box[ZZ][ZZ]));
+    fprintf(f, "tilt %.12g %.12g %.12g %d\n", double(box[YY][XX]), double(box[ZZ][XX]),
+            double(box[ZZ][YY]), int(periodicZ));
     fprintf(f, "ewaldLz %.12g\nepsilon_r %.12g\n", double(effectiveLz), double(epsilonR));
     fprintf(f, "use3dc %d\n", use3dc ? 1 : 0);
     fprintf(f, "geom_checksum %.12g\n", geom);
@@ -1118,7 +1040,7 @@ void compute_cpm_matrix(int          nEleAtoms,
 
     // Compute each contribution (all in nm units)
     printf("  Computing real-space contribution...\n");
-    calc_matrix_real(nEleAtoms, x, boxSize, eta_per_atom, ewaldcoeff_q, cutoff, periodicZ, rReal.data());
+    calc_matrix_real(nEleAtoms, x, box, eta_per_atom, ewaldcoeff_q, cutoff, periodicZ, rReal.data());
 
     printf("  Computing self-interaction contribution...\n");
     calc_matrix_self(nEleAtoms, eta_per_atom, ewaldcoeff_q, rSelf.data());
@@ -1135,6 +1057,12 @@ void compute_cpm_matrix(int          nEleAtoms,
     const char* envDirect = std::getenv("GMX_CPM_DIRECT_KSPACE");
     bool useDirect = (envDirect != nullptr && std::string(envDirect) == "1");
 
+    // The legacy debug implementation assumes separable Cartesian modes.
+    if (useDirect && (box[YY][XX] || box[ZZ][XX] || box[ZZ][YY]))
+    {
+        printf("  Using the full reciprocal basis for a triclinic CPM matrix.\n");
+        useDirect = false;
+    }
     if (useDirect)
     {
         printf("  Computing k-space contribution (direct method)...\n");
@@ -1143,7 +1071,7 @@ void compute_cpm_matrix(int          nEleAtoms,
     else
     {
         printf("  Computing k-space contribution (optimized Ewald)...\n");
-        calc_matrix_kspace_optimized(nEleAtoms, x, boxSize, volume, ewaldcoeff_q, nkx, nky, nkz,
+        calc_matrix_kspace_optimized(box, nEleAtoms, x, boxSize, volume, ewaldcoeff_q, nkx, nky, nkz,
                                      static_cast<double>(ewald_rtol), rKspace.data());
     }
 
@@ -1184,7 +1112,7 @@ void compute_cpm_matrix(int          nEleAtoms,
         save_matrix_to_file("inv_MatrixA.dat", nEleAtoms, inv_MatrixA);
         printf("  Saving MatrixA.meta (provenance for the load-time check)...\n");
         save_matrix_meta(nEleAtoms, x, box, effectiveLz, epsilonR, eta_per_atom, ewaldcoeff_q, cutoff,
-                         ewald_rtol, use3dc, tf_diag != nullptr, tf_ltf_sum, tf_vol_sum);
+                         ewald_rtol, use3dc, periodicZ, tf_diag != nullptr, tf_ltf_sum, tf_vol_sum);
 
         // Also save individual components for debugging
         printf("  Saving individual component matrices for debugging...\n");

@@ -563,7 +563,7 @@ requires the companion dataset; see [REPRODUCING.md](REPRODUCING.md).
 ### Bonded mobile electrodes
 
 The matrix-free solver includes electrode pairs even when the nonbonded topology
-excludes bonded neighbours. For single-rank rectangular XYZ PME without listed
+excludes bonded neighbours. For single-rank XYZ or XY wall PME without listed
 electrode pairs, `GMX_CPM_RESTORE_EXCLUDED=1` restores the excluded electrode
 point-Coulomb contribution to forces, energy and virial. The existing Gaussian
 correction still acts on these pairs. This opt-in leaves all LJ exclusions intact.
@@ -586,3 +586,18 @@ of excluded point charges. Remove any duplicate pair correction in postprocessin
 Setting `GMX_CPM_NO_SR_FORCE` (even to 0) disables this force, energy and
 virial together for diagnostics. Leave it unset for production. Gaussian
 self energy and potentiostat work are outside this pair contribution.
+
+### Triclinic cells and matrix reuse
+
+CPM accepts the same lower-triangular box convention as GROMACS. Short-range
+electrode terms use the full lattice in XYZ and only a and b for XY walls.
+Ordinary PME cutoff restrictions still apply. Matrix-free CG refreshes the
+neighbor list and device coefficients when any box component changes, including
+pure shear. Use this solver for moving electrodes or a time-dependent cell.
+
+For fixed electrodes at fixed cell shape and volume, the dense matrix uses the
+reciprocal lattice of the Ewald box. The Cartesian debug option
+`GMX_CPM_DIRECT_KSPACE=1` falls back to the full-basis sum for tilted cells.
+Rebuild any pre-existing triclinic matrices in a fresh directory. The matrix
+metadata now records all three tilt components and z periodicity. Always keep
+the metadata with its corresponding matrix files.

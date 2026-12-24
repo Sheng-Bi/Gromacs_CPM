@@ -56,6 +56,7 @@
 #include "gromacs/domdec/partition.h"
 #include "gromacs/essentialdynamics/edsam.h"
 #include "gromacs/ewald/pme.h"
+#include "gromacs/ewald/cpm_pbc.h"
 #include "gromacs/ewald/pme_pp_comm_gpu.h"
 #include "gromacs/gmxlib/network.h"
 #include "gromacs/gmxlib/nonbonded/nb_free_energy.h"
@@ -899,7 +900,7 @@ static void launchGpuEndOfStepTasks(nonbonded_verlet_t*               nbv,
 // electrode pairs, while PME + the ordinary exclusion mask omits 1/r for
 // excluded pairs. Restore only that point term. Never enable bonded LJ.
 static void restoreCpmExcludedCoulomb(const gmx_localtop_t& top,
-                                      int n, const matrix box,
+                                      int n, const matrix box, bool periodicZ,
                                       gmx::ArrayRef<const gmx::RVec> x,
                                       const real* q, const interaction_const_t& ic,
                                       const StepWorkload& work,
@@ -937,7 +938,10 @@ static void restoreCpmExcludedCoulomb(const gmx_localtop_t& top,
             for (int d = 0; d < DIM; ++d)
             {
                 dr[d] = x[i][d] - x[j][d];
-                dr[d] -= box[d][d] * std::round(dr[d] / box[d][d]);
+            }
+            cpmImage(box, periodicZ, ic.rcoulomb, dr[XX], dr[YY], dr[ZZ]);
+            for (int d = 0; d < DIM; ++d)
+            {
                 r2 += dr[d] * dr[d];
             }
             if (r2 <= 0 || r2 >= ic.rcoulomb * ic.rcoulomb)
@@ -1729,10 +1733,10 @@ void do_force(FILE*                               fplog,
     std::vector<real> qBeforeSolve;
     if (restoreCpm)
     {
-        if (DOMAINDECOMP(cr) || inputrec->ePBC != epbcXYZ || TRICLINIC(box)
+        if (DOMAINDECOMP(cr) || (inputrec->ePBC != epbcXYZ && inputrec->ePBC != epbcXY)
             || fr->userint1 > mdatoms->homenr || !fr->pmedata)
         {
-            gmx_fatal(FARGS, "CPM point-charge restoration requires one rank and rectangular XYZ PME");
+            gmx_fatal(FARGS, "CPM point-charge restoration requires one rank and XYZ or XY PME");
         }
         // Match the charges on the actual point-Coulomb nonbonded pass.
         if (!cpmForceAfterSolve)
@@ -2039,7 +2043,8 @@ void do_force(FILE*                               fplog,
     {
         const auto& q = cpmForceAfterSolve ? gmx_pme_cpm_solved_charges(fr->pmedata) : qBeforeSolve;
         GMX_RELEASE_ASSERT(int(q.size()) == fr->userint1, "Missing CPM force-pass charges");
-        restoreCpmExcludedCoulomb(*top, fr->userint1, box, x.unpaddedConstArrayRef(),
+        restoreCpmExcludedCoulomb(*top, fr->userint1, box, inputrec->ePBC == epbcXYZ,
+                                  x.unpaddedConstArrayRef(),
                                   q.data(), *fr->ic, stepWork, forceOut.forceWithVirial(), enerd);
     }
 

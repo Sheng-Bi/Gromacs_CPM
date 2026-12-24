@@ -38,3 +38,21 @@ forces and EDR Potential and Vir-XX, checking the energy/force relation,
 virial sign and factor, action/reaction, and unchanged liquid forces.
 The tiny time step isolates the correction at effectively fixed positions.
 This does not test long-time dynamics or barostat stability.
+
+### Triclinic geometry and energy-only reruns
+
+Run the CPU test with an independent **GMX_GPU=OFF** build. Selecting CPU
+kernels in a CUDA build does not exercise the same rerun energy flags.
+
+```sh
+python3 tests/flexible_cpm/check_triclinic.py /path/to/cpu/gmx --mode cpu
+python3 tests/flexible_cpm/check_triclinic.py /path/to/cuda/gmx --mode hybrid
+python3 tests/flexible_cpm/check_triclinic.py /path/to/cuda/gmx --mode cuda
+```
+
+These compare written MD and rerun energies, translation by one quarter of
+the b vector with rewrapping, excluded-pair restoration, and dense versus
+matrix-free charges. A four-frame rerun changes only the shear, moving an
+electrode pair from outside the buffered neighbor list to 0.15 nm. The CUDA
+test checks the first post-shear force. XYZ and XY walls use separate cells.
+The pair harness additionally covers multiple translations involving c.

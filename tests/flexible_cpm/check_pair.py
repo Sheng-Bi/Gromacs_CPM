@@ -31,7 +31,7 @@ struct gmx_pme_t { real epsilon_r=1; bool cpmPeriodicZ=true;
  std::vector<int> sr_nlist_row_ptr,sr_nlist_col_idx;
  std::vector<real> sr_nlist_coeff,eta_per_atom={19.79,19.79};
  bool sr_nlist_valid=false;
- gmx::RVec sr_list_box{};
+ matrix sr_list_box{};
  real sr_list_cutoff=0,sr_coeff_beta=0,sr_coeff_epsilon=0;
  bool sr_coeff_upload=false;
  std::vector<gmx::RVec> sr_coeff_x;
@@ -92,12 +92,31 @@ int main(){
  x[1][0]=1.21; if(calc()!=0) return 5;
  x[1][0]=2.8; if(calc()!=0) return 6;
  box[0][0]=3.0; if(calc()<=0) return 7;
+ // Pure shear: fixed coordinates and diagonals, only b_x changes.
+ box[1][1]=3; box[1][0]=1;
+ x[0]={.7,.075,2}; x[1]={1.7,2.925,2};
+ double across=calc();
+ int gen=g_cpmNlistGen;
+ box[1][0]=-.5;
+ if(calc()!=0 || g_cpmNlistGen==gen) return 10;
+ box[1][0]=1;
+ if(across<=0 || std::abs(calc()-across)>1e-10) return 11;
+ x[1]={.7,-.075,2};
+ if(std::abs(calc()-across)>1e-10) return 12;
+ // Tilt in both c components, translated by multiple lattice vectors.
+ box[2][0]=-.9; box[2][1]=.8;
+ x[1]={.7-.9+2-3,-.075+.8+6,7};
+ if(std::abs(calc()-across)>1e-10) return 13;
+ p.cpmPeriodicZ=false;
+ p.sr_nlist_valid=false;
+ if(calc()!=0) return 14;
+ printf("Triclinic shear, translations and XY walls passed.\n");
  return (std::abs(reused-fresh)>1e-8 || std::abs(f[0][0]-ref)>1e-6)?1:0;
 }
 """
 with tempfile.TemporaryDirectory() as d:
     cpp=Path(d)/'pair.cpp'
-    cpp.write_text(header+src[start:end]+main)
+    cpp.write_text(header+(repo/"gromacs/src/gromacs/ewald/cpm_pbc.h").read_text()+src[start:end]+main)
     exe=Path(d)/'pair'
     subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(exe)],check=True)
     sys.exit(subprocess.run([str(exe)]).returncode)

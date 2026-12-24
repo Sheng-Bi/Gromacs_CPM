@@ -70,6 +70,7 @@
 #include "gmxpre.h"
 
 #include "pme.h"
+#include "cpm_pbc.h"
 
 #include "config.h"
 
@@ -1161,15 +1162,15 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
     pme->sr_list_cutoff = rcoulomb;
     for (int k = 0; k < DIM; ++k)
     {
-        pme->sr_list_box[k] = box[k][k];
+        for (int d = 0; d < DIM; ++d)
+        {
+            pme->sr_list_box[k][d] = box[k][d];
+        }
     }
     const real buffer   = 0.2;  // Buffer distance (nm) - list valid until atoms move this far
     const real rc_list  = rcoulomb + buffer;  // Neighbor list cutoff
     const real rc_list2 = rc_list * rc_list;
 
-    const real boxx = box[XX][XX];
-    const real boxy = box[YY][YY];
-    const real boxz = box[ZZ][ZZ];
 
     // Store reference positions and buffer
     pme->sr_nlist_x_ref.resize(nEleAtoms);
@@ -1198,12 +1199,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
             real dy = x_electrode[j][YY] - yi;
             real dz = x_electrode[j][ZZ] - zi;
 
-            dx -= boxx * std::round(dx / boxx);
-            dy -= boxy * std::round(dy / boxy);
-            if (pme->cpmPeriodicZ)
-            {
-                dz -= boxz * std::round(dz / boxz);
-            }
+            cpmImage(box, pme->cpmPeriodicZ, rc_list, dx, dy, dz);
 
             real r2 = dx * dx + dy * dy + dz * dz;
             if (r2 < rc_list2 && r2 > 1e-14)
@@ -1243,12 +1239,7 @@ static void build_electrode_nlist(gmx_pme_t*                     pme,
             real dy = x_electrode[j][YY] - yi;
             real dz = x_electrode[j][ZZ] - zi;
 
-            dx -= boxx * std::round(dx / boxx);
-            dy -= boxy * std::round(dy / boxy);
-            if (pme->cpmPeriodicZ)
-            {
-                dz -= boxz * std::round(dz / boxz);
-            }
+            cpmImage(box, pme->cpmPeriodicZ, rc_list, dx, dy, dz);
 
             real r2 = dx * dx + dy * dy + dz * dz;
             if (r2 < rc_list2 && r2 > 1e-14)
@@ -1277,9 +1268,12 @@ static gmx_bool check_nlist_needs_rebuild(gmx_pme_t*                     pme,
     }
     for (int k = 0; k < DIM; ++k)
     {
-        if (box[k][k] != pme->sr_list_box[k])
+        for (int d = 0; d < DIM; ++d)
         {
-            return TRUE;
+            if (box[k][d] != pme->sr_list_box[k][d])
+            {
+                return TRUE;
+            }
         }
     }
 
@@ -1335,16 +1329,11 @@ static void prepare_electrode_sr(gmx_pme_t* pme, gmx::ArrayRef<const gmx::RVec> 
         for (int idx = pme->sr_nlist_row_ptr[i]; idx < pme->sr_nlist_row_ptr[i + 1]; ++idx)
         {
             const int j = pme->sr_nlist_col_idx[idx];
-            real r2 = 0;
-            for (int k = 0; k < DIM; ++k)
-            {
-                real delta = x[j][k] - x[i][k];
-                if (k != ZZ || pme->cpmPeriodicZ)
-                {
-                    delta -= box[k][k] * std::round(delta / box[k][k]);
-                }
-                r2 += delta * delta;
-            }
+            real dx = x[j][XX] - x[i][XX];
+            real dy = x[j][YY] - x[i][YY];
+            real dz = x[j][ZZ] - x[i][ZZ];
+            cpmImage(box, pme->cpmPeriodicZ, cutoff, dx, dy, dz);
+            const real r2 = dx * dx + dy * dy + dz * dz;
             real coeff = 0;
             if (r2 > 1e-14 && r2 < cutoff2)
             {
@@ -1406,7 +1395,7 @@ void gmx_pme_calc_Aq_sr(gmx_pme_t*                     pme,
 // This adds the correction: -erfc(eta_ij*r)/r so total becomes erf(eta_ij*r)/r
 // Force expression: F_i = sum_j q_i * q_j * f(r_ij) * r_hat_ij
 // where f(r) = -d/dr[-erfc(eta_ij*r)/r] = -2*eta_ij/sqrt(pi)*exp(-eta_ij^2*r^2)/r - erfc(eta_ij*r)/r^2
-// Note: Assumes Aq_sr has been called first so neighbor list is already built
+// Force-first evaluation also checks the neighbor list.
 // Uses pme->eta_per_atom for per-atom eta values
 void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                               gmx::ArrayRef<const gmx::RVec> x_electrode,
@@ -1423,9 +1412,6 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
     const real inv_sqrt_pi = 1.0 / std::sqrt(M_PI);
     const real rc2         = rcoulomb * rcoulomb;
 
-    const real boxx = box[XX][XX];
-    const real boxy = box[YY][YY];
-    const real boxz = box[ZZ][ZZ];
 
     // bisheng 2026 - the Extended-Lagrangian ordering computes forces BEFORE the
     // first Aq_sr call of the run, so the neighbor list may not exist yet.
@@ -1468,12 +1454,7 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                 real dy = x_electrode[j][YY] - yi;
                 real dz = x_electrode[j][ZZ] - zi;
 
-                dx -= boxx * std::round(dx / boxx);
-                dy -= boxy * std::round(dy / boxy);
-                if (pme->cpmPeriodicZ)
-                {
-                    dz -= boxz * std::round(dz / boxz);
-                }
+                cpmImage(box, pme->cpmPeriodicZ, rcoulomb, dx, dy, dz);
 
                 real r2 = dx * dx + dy * dy + dz * dz;
 
