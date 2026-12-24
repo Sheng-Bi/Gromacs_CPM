@@ -19,7 +19,12 @@ int g_cpmNlistGen=0;
 int gmx_omp_get_thread_num(){return 0;}
 namespace gmx {
 using RVec=std::array<real,3>;
-template<typename T> using ArrayRef=T*;
+template<typename T> struct ArrayRef {
+ T* p;
+ ArrayRef(T* a):p(a){}
+ bool empty() const {return !p;}
+ T& operator[](int i) const {return p[i];}
+};
 }
 struct gmx_pme_t { real epsilon_r=1; bool cpmPeriodicZ=true;
  std::vector<gmx::RVec> sr_nlist_x_ref;
@@ -51,13 +56,36 @@ int main(){
  double fresh=calc();
  printf("K initial %.9g reused %.9g fresh %.9g (relative discrepancy %.4f%%)\n",initial,reused,fresh,100*(reused/fresh-1));
  double C=138.935456;
- gmx_pme_calc_Aq_sr_force(&p,x,q,2,box,1.2,C,f,1,false);
+ double energy=0;
+ matrix vir={};
+ gmx_pme_calc_Aq_sr_force(&p,x,q,2,box,1.2,C,f,1,&energy,vir);
  auto U=[&](double xi){
    double r=x[1][0]-xi;
    return -C*q[0]*q[1]*std::erfc(19.79*r/std::sqrt(2.))/r;
  };
  double h=1e-6, ref=(U(-h)-U(h))/(2*h);
  printf("Correction force i,x code %.9g finite difference %.9g kJ/mol/nm\n",f[0][0],ref);
+ if(std::abs(energy-U(0))>1e-10 || std::abs(vir[0][0]-.5*.143*f[0][0])>1e-10) return 8;
+ // Opposite charges, unequal widths, and a pair across the periodic x face.
+ p.eta_per_atom[1]=15; q[1]=-.04;
+ x[0]={4.95,0,0}; x[1]={.06,.066,.039};
+ gmx::RVec d={.11,.066,.039}, forces[2]={};
+ matrix v={};
+ double e=0;
+ gmx_pme_calc_Aq_sr_force(&p,x,q,2,box,1.2,C,forces,1,&e,v);
+ auto strain=[&](int k,int l,double t){
+   gmx::RVec y[2]={x[0],x[1]};
+   y[1][l]+=t*d[k];
+   double u=0;
+   gmx_pme_calc_Aq_sr_force(&p,y,q,2,box,1.2,C,nullptr,1,&u,nullptr);
+   return u;
+ };
+ for(int k=0;k<3;k++) for(int l=0;l<3;l++){
+   double numeric=(strain(k,l,h)-strain(k,l,-h))/(4*h);
+   if(!std::isfinite(numeric)||std::abs(v[k][l]-numeric)>1e-8) return 9;
+ }
+ printf("All nine virial components match strain derivatives.\n");
+ x[0]={0,0,0}; x[1]={.143,0,0};
  // Check a pair moving across the cutoff within the skin, then a box change.
  x[1][0]=1.21; if(calc()!=0) return 3;
  x[1][0]=1.19; if(calc()<=0) return 4;

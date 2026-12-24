@@ -1417,7 +1417,8 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                               real                           coulomb_factor,
                               gmx::ArrayRef<gmx::RVec>       f_electrode,
                               int                            nthreads,
-                              gmx_bool                       b3dc)
+                              real*                          energy,
+                              matrix                         virial)
 {
     const real inv_sqrt_pi = 1.0 / std::sqrt(M_PI);
     const real rc2         = rcoulomb * rcoulomb;
@@ -1434,18 +1435,15 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
         build_electrode_nlist(pme, x_electrode, nEleAtoms, box, rcoulomb, nthreads);
     }
 
-    // Use thread-local force buffers to avoid race conditions
-    std::vector<std::vector<gmx::RVec>> f_local(nthreads);
-    for (int t = 0; t < nthreads; t++)
+    struct PairOutput
     {
-        f_local[t].resize(nEleAtoms, {0.0, 0.0, 0.0});
-    }
-
+        double energy = 0;
+        double virial[DIM][DIM] = {};
+    };
+    std::vector<PairOutput> partial(nthreads);
     #pragma omp parallel num_threads(nthreads)
     {
-        int tid = gmx_omp_get_thread_num();
-        gmx::RVec* f_thread = f_local[tid].data();
-
+        PairOutput& local = partial[gmx_omp_get_thread_num()];
         #pragma omp for
         for (int i = 0; i < nEleAtoms; i++)
         {
@@ -1456,6 +1454,7 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
             const real eta_i  = pme->eta_per_atom[i];
             const real eta_i2 = eta_i * eta_i;
 
+            gmx::RVec fi = { 0, 0, 0 };
             const int start = pme->sr_nlist_row_ptr[i];
             const int end   = pme->sr_nlist_row_ptr[i + 1];
 
@@ -1496,27 +1495,62 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                     // dx = x_j - x_i, so F_i = +U'(r) dx/r.
                     // For U = -erfc(eta*r)/r this attracts like charges,
                     // reducing the point-charge repulsion.
+                    const real erfcEta = std::erfc(eta_ij * r);
                     const real derivative = two_eta_ij * inv_sqrt_pi * std::exp(-eta_ij_sq * r2) * inv_r
-                                            + std::erfc(eta_ij * r) * inv_r2;
-                    const real fscal = coulomb_factor * qi * qj * derivative * inv_r;
+                                            + erfcEta * inv_r2;
+                    const real qq = coulomb_factor * qi * qj;
+                    const real fscal = qq * derivative * inv_r;
+                    fi[XX] += fscal * dx;
+                    fi[YY] += fscal * dy;
+                    fi[ZZ] += fscal * dz;
 
-                    // Add force to i
-                    f_thread[i][XX] += fscal * dx;
-                    f_thread[i][YY] += fscal * dy;
-                    f_thread[i][ZZ] += fscal * dz;
+                    // CSR contains both directions. Count each pair once for
+                    // U and Xi = -1/2 (x_i - x_j) tensor F_i, using the same image.
+                    if (i < j)
+                    {
+                        if (energy)
+                        {
+                            local.energy -= qq * erfcEta * inv_r;
+                        }
+                        if (virial)
+                        {
+                            const real d[DIM] = { dx, dy, dz };
+                            for (int k = 0; k < DIM; ++k)
+                            {
+                                for (int l = 0; l < DIM; ++l)
+                                {
+                                    local.virial[k][l] += 0.5 * fscal * d[k] * d[l];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Each row belongs to exactly one thread and only writes its own atom.
+            if (!f_electrode.empty())
+            {
+                for (int k = 0; k < DIM; ++k)
+                {
+                    f_electrode[i][k] += fi[k];
                 }
             }
         }
     }
-
-    // Reduce thread-local forces to output
-    for (int i = 0; i < nEleAtoms; i++)
+    for (const auto& local : partial)
     {
-        for (int t = 0; t < nthreads; t++)
+        if (energy)
         {
-            f_electrode[i][XX] += f_local[t][i][XX];
-            f_electrode[i][YY] += f_local[t][i][YY];
-            f_electrode[i][ZZ] += f_local[t][i][ZZ];
+            *energy += local.energy;
+        }
+        if (virial)
+        {
+            for (int k = 0; k < DIM; ++k)
+            {
+                for (int l = 0; l < DIM; ++l)
+                {
+                    virial[k][l] += local.virial[k][l];
+                }
+            }
         }
     }
 }
@@ -4882,25 +4916,6 @@ int gmx_pme_do(struct gmx_pme_t*              pme,
         if (bCalcF)
         {
             /* interpolate forces for our local atoms */
-
-            // bisheng 2025 - Add electrode-electrode SR force correction for flexible electrodes
-            // This corrects PME's point-charge assumption for Gaussian electrode charges
-            // Only needed for matrix-free CG (inv_or_cg == 2) which supports flexible electrodes
-            // bisheng 2026 - GMX_CPM_NO_SR_FORCE switches it off, as on 2026, so its size can be
-            // measured (it acts on electrode atoms only, so a frozen electrode never shows it).
-            static const bool cpmNoSrForce = (getenv("GMX_CPM_NO_SR_FORCE") != nullptr);
-            if (pme->inv_or_cg == 2 && pme->nEleAtoms > 0 && !cpmNoSrForce)
-            {
-                const int nEleAtoms = pme->nEleAtoms;
-                auto x_ele = coordinates.subArray(0, nEleAtoms);
-                auto q_ele = gmx::constArrayRefFromArray(chargeA, nEleAtoms);
-                auto f_ele = forces.subArray(0, nEleAtoms);
-                real coulomb_factor = ONE_4PI_EPS0 / pme->epsilon_r;
-
-                gmx_pme_calc_Aq_sr_force(pme, x_ele, q_ele, nEleAtoms, box,
-                                         pme->rcoulomb, coulomb_factor, f_ele,
-                                         pme->nthread, pme->bEwald3DC);
-            }
 
             /* If we are running without parallelization,
              * atc->f is the actual force array, not a buffer,

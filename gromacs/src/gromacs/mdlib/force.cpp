@@ -1094,6 +1094,24 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     static int pme_flags_charge = GMX_PME_SPREAD | GMX_PME_SOLVE | GMX_PME_CALC_POT | GMX_PME_CALC_Q;
                     // bisheng 2026 - uses the OUTER status (stays 0 on the GPU PME path)
 
+                    // Apply once per force pass, outside the PME grid loop. Use
+                    // exactly the charges selected for that pass, before prediction.
+                    const auto cpmCoords = gmx::constArrayRefFromArray(
+                            coordinates.unpaddedConstArrayRef().data(), md->homenr - fr->n_tpi);
+                    static const bool cpmNoSrForce = (getenv("GMX_CPM_NO_SR_FORCE") != nullptr);
+                    const auto applySrForceCorrection = [&](const real* qForcePass) {
+                        if (fr->userint2 == 2 && nEleAtoms > 0 && !cpmNoSrForce)
+                        {
+                            auto f = forceWithVirial.force_.subArray(0, stepWork.computeForces ? nEleAtoms : 0);
+                            gmx_pme_calc_Aq_sr_force(
+                                    fr->pmedata, cpmCoords.subArray(0, nEleAtoms),
+                                    gmx::constArrayRefFromArray(qForcePass, nEleAtoms), nEleAtoms,
+                                    box, fr->pmedata->rcoulomb, ONE_4PI_EPS0 / fr->pmedata->epsilon_r,
+                                    f, fr->pmedata->nthread, stepWork.computeEnergy ? &Vlr_q : nullptr,
+                                    stepWork.computeVirial ? ewaldOutput.vir_q : nullptr);
+                        }
+                    };
+
                     // bisheng 2026 - GPU PME path: the charge pass (spread with
                     // electrode charges zeroed, FFT, solve, back-FFT) has already
                     // run on the GPU, launched from do_force. Gather the per-atom
@@ -1103,30 +1121,6 @@ void do_force_lowlevel(t_forcerec*                         fr,
                     if (useGpuPmeCpm)
                     {
                         const bool extLagGpu = (fr->userreal3 > 0 && fr->userint2 == 2);
-                        auto       cpmCoords = gmx::constArrayRefFromArray(
-                                coordinates.unpaddedConstArrayRef().data(), md->homenr - fr->n_tpi);
-
-                        // bisheng 2026 - the stock GPU gather computes point-charge PME
-                        // forces only; for flexible electrodes (userint2=2) the CPU path
-                        // additionally applies the electrode-electrode Gaussian
-                        // short-range force correction inside gmx_pme_do. Mirror it
-                        // here with the charges the force pass actually uses: q(N) for
-                        // the ExtLag ordering (force pass already ran), the freshly
-                        // solved q(N) below for the standard ordering.
-                        static const bool cpmNoSrForce = (getenv("GMX_CPM_NO_SR_FORCE") != nullptr);
-                        const auto applySrForceCorrection = [&](const real* qForcePass) {
-                            if (fr->userint2 == 2 && nEleAtoms > 0 && !cpmNoSrForce)
-                            {
-                                auto x_ele = cpmCoords.subArray(0, nEleAtoms);
-                                auto q_ele = gmx::constArrayRefFromArray(qForcePass, nEleAtoms);
-                                auto f_ele = forceWithVirial.force_.subArray(0, nEleAtoms);
-                                const real coulomb_factor = ONE_4PI_EPS0 / fr->pmedata->epsilon_r;
-                                gmx_pme_calc_Aq_sr_force(fr->pmedata, x_ele, q_ele, nEleAtoms, box,
-                                                         fr->pmedata->rcoulomb, coulomb_factor, f_ele,
-                                                         fr->pmedata->nthread, fr->pmedata->bEwald3DC);
-                            }
-                        };
-
                         // bisheng 2026 - the electrode charges the short-range kernel
                         // used for THIS step's forces. On the GPU PME path md->chargeA
                         // is still untouched here (the charge pass runs from a separate
@@ -1220,6 +1214,7 @@ void do_force_lowlevel(t_forcerec*                         fr,
                                 lambda[efptCOUL], lambda[efptVDW], &ewaldOutput.dvdl[efptCOUL],
                                 &ewaldOutput.dvdl[efptVDW], pme_flags);
                         wallcycle_stop(wcycle, ewcPMEMESH);
+                        applySrForceCorrection(md->chargeA);
                         // Step 2: Reset electrode charges to 0, then Extended Lagrangian computes q(N+1)
                         #pragma omp parallel for num_threads(nthreads)
                         for(int i = 0; i < nEleAtoms; i++)
@@ -1301,6 +1296,7 @@ void do_force_lowlevel(t_forcerec*                         fr,
                                 &ewaldOutput.dvdl[efptVDW], pme_flags);
                         wallcycle_stop(wcycle, ewcPMEMESH);
 
+                        applySrForceCorrection(md->chargeA);
                         // Restore the solved charges: they are what the predictor
                         // extrapolates from and what gets reported/logged.
                         if (!cpmForcePassUsesSolved(fr->pmedata))

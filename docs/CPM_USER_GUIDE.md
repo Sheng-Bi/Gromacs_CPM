@@ -572,3 +572,17 @@ It is disabled by default for compatibility. It does not change ordinary fixed-c
 Do not enable this for topologies with explicit electrode 1–4 pair terms or
 a separate electrostatic replacement. The standard GROMACS potential energy
 is not the full constant-potential thermodynamic potential.
+
+### Gaussian pair energy and pressure tensor
+
+For matrix-free electrodes (`userint2 = 2`), the force pass includes the
+short-range Gaussian electrode-pair correction in Coulomb reciprocal energy
+and the direct virial on CPU and CUDA. Each pair inside the real-space cutoff
+contributes once, with the periodic displacement and charges used for the force.
+For displacement d = x_j − x_i and correction force F_i, the GROMACS virial
+contribution is d ⊗ F_i / 2. This term is separate from the optional restoration
+of excluded point charges. Remove any duplicate pair correction in postprocessing.
+
+Setting `GMX_CPM_NO_SR_FORCE` (even to 0) disables this force, energy and
+virial together for diagnostics. Leave it unset for production. Gaussian
+self energy and potentiostat work are outside this pair contribution.

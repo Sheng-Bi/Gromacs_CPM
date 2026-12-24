@@ -302,7 +302,7 @@ void gmx_pme_calc_Aq_sr(gmx_pme_t*                     pme,
  * This adds the correction: -erfc(η_ij·r)/r so total becomes erf(η_ij·r)/r.
  * Uses pme->eta_per_atom for per-atom eta values.
  *
- * Note: Assumes gmx_pme_calc_Aq_sr has been called first so neighbor list is already built.
+ * The neighbor list is checked here, including on force-first steps.
  *
  * \param[in]     pme            PME data structure (contains neighbor list and eta_per_atom)
  * \param[in]     x_electrode    Electrode atom positions
@@ -311,9 +311,10 @@ void gmx_pme_calc_Aq_sr(gmx_pme_t*                     pme,
  * \param[in]     box            Simulation box
  * \param[in]     rcoulomb       Coulomb cutoff distance
  * \param[in]     coulomb_factor Coulomb constant (ONE_4PI_EPS0 / epsilon_r)
- * \param[in,out] f_electrode    Forces on electrode atoms (will be added to)
+ * \param[in,out] f_electrode    Forces to increment, or empty for energy only
  * \param[in]     nthreads       Number of OpenMP threads
- * \param[in]     b3dc           Whether 3DC (slab) geometry is used
+ * \param[in,out] energy         Pair energy accumulator or nullptr
+ * \param[in,out] virial         Direct virial accumulator or nullptr
  */
 void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                               gmx::ArrayRef<const gmx::RVec> x_electrode,
@@ -324,7 +325,8 @@ void gmx_pme_calc_Aq_sr_force(gmx_pme_t*                     pme,
                               real                           coulomb_factor,
                               gmx::ArrayRef<gmx::RVec>       f_electrode,
                               int                            nthreads,
-                              gmx_bool                       b3dc);
+                              real*                          energy,
+                              matrix                         virial);
 
 /*! \brief Compute self-term for electrode atoms in matrix-free CG.
  *
